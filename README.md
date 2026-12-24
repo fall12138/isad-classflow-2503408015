@@ -49,6 +49,7 @@ python -m http.server 8080
 | `html教材/` | 数字教材章节页 ch01–ch09、首页与实验页（页尾引入 ClassFlow 两个脚本） |
 | `classflow.js` / `classflow-cloud.js` | 改造后的运行脚本（与 `05-实施成果/` 同名文件内容一致） |
 | `style.css` | 数字教材样式 + 补回的 ClassFlow 悬浮条 / 弹窗 / 签到样式 |
+| `vendor/xlsx.full.min.js` | SheetJS 0.20.3，名单导入解析 `.xls / .xlsx` 用 |
 | `classflow-archive.js` | 过程数据脱敏入仓模块（按需加载） |
 | `classflow-mock.js` | 本地 mock 验证层（测试/演示用，页面不加载） |
 | `data/README.md` | 入仓规范：路径、字段、信封、脱敏与复核口径 |
@@ -71,7 +72,7 @@ node tests/demo-archive.js                   # 本地 mock 入仓演示
 
 - 仓库内只有构造的演示数据，不含真实学生名单、学号、脱敏盐或任何访问令牌；`选课名单.json` 为空模板。
 - 互动功能依赖课程既有云端配置（见 `classflow-cloud.js` 顶部公开配置）；归档入仓时由教师在页面里临时填入 GitHub 用户名与有 `Contents: write` 权限的令牌，令牌不落盘、不入仓。
-- **v1.1 上线待补**：① 云端 `cf_checkins` 表尚未创建，线上签到需先建表并配置权限（当前本地单文件预览以本机存储模拟已验证流程）；② 仓库未带 `vendor/xlsx.full.min.js`，线上暂不支持 `.xls/.xlsx` 导入（CSV / JSON 可用）；③ 示例题库与解析库仅内嵌在本地单文件预览版，线上页面无题库时练习回退原教材链接。
+- **v1.1 上线待补**：① 云端 `cf_checkins` 表尚未创建，线上签到需先建表并配置权限（当前本地单文件预览以本机存储模拟已验证流程）；② 示例题库仅内嵌在本地单文件预览版，线上页面无题库时练习回退原教材链接（`.xls/.xlsx` 解析库已随仓库分发 `vendor/xlsx.full.min.js`，线上导入可用）。
 - 教师口令 `1111` 为前端明文演示配置（已知缺陷 DEF-01），仅用于本机切换教师 / 学生演示身份，不构成鉴权。
 - 课程教材 `images/`、`media/`、`pages/` 未上传，线上正文插图会裂图、附录页链接 404，不影响 ClassFlow 功能。
 - 详细设计与验证边界见 `05-系统实施.md` §9、`06-测试报告.md` §9、`07-部署交付.md` §8。
