@@ -517,7 +517,7 @@ body.cf-lock{overflow:hidden}
 .cf-q-opt:hover{border-color:var(--teal);background:#f2faf8}
 .cf-q-opt.picked{border-color:var(--teal);background:#e7f4f0;font-weight:700}
 /* 互动面板分页签 */
-.cf-tabs{display:flex;gap:6px;margin:12px 0 12px;border-bottom:1px solid var(--line)}
+.cf-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 12px;border-bottom:1px solid var(--line)}
 .cf-tab{border:1px solid transparent;border-bottom:0;border-radius:8px 8px 0 0;background:transparent;padding:8px 14px;font:inherit;font-size:13px;color:var(--mute);cursor:pointer}
 .cf-tab:hover{color:var(--teal)}
 .cf-tab.on{background:#fff;border-color:var(--line);color:var(--teal);font-weight:700;margin-bottom:-1px}
@@ -559,5 +559,14 @@ button.cf-practice-card{width:100%;text-align:left;font:inherit;cursor:pointer}
 .cf-checkin-msg:empty{display:none}
 .cf-checkin-msg.ok{background:#e7f6ec;color:#1F6B5C;border:1px solid #b8e0c8}
 .cf-checkin-msg.err{background:#fde8e6;color:#8a3b31;border:1px solid #f0c0ba}
-@media (max-width:560px){.cf-checkin-form{grid-template-columns:1fr}.cf-checkin-code{font-size:26px}}
+@media (max-width:560px){.cf-checkin-form{grid-template-columns:1fr}.cf-checkin-code{font-size:26px}.cf-roll-form{grid-template-columns:1fr}}
+/* 随机点名（可复现） */
+.cf-roll-rule{background:#f2fbfc;border:1px solid #bfe3e0;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:13px;color:var(--ink);line-height:1.6}
+.cf-roll-form{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:end;margin:8px 0 10px}
+.cf-roll-result{min-height:58px;margin-top:8px;padding:12px 14px;border:1px dashed rgba(15,110,140,.4);border-radius:10px;background:#fbfdfe}
+.cf-roll-result:empty{display:none}
+.cf-roll-name{font-size:24px;font-weight:800;color:var(--teal);line-height:1.3}
+.cf-roll-meta{font-size:13px;color:var(--ink);margin-top:4px}
+.cf-roll-seed{font-size:12px;color:var(--mute);margin-top:6px;word-break:break-all}
+.cf-stat-correct{background:#e7f6ec;border-color:#b8e0c8;color:#1F6B5C}
 @media print{.cf-dock,.cf-modal,.cf-danmaku,.cf-toast{display:none !important}}

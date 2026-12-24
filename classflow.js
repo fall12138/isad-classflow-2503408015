@@ -48,7 +48,7 @@
     live: {
       dmStop:null, qStop:null, lastDm:0, lastQ:0, currentQ:0, dmList:[],
       seenIds:{}, seenOrder:[], failDm:0, failQ:0, syncState:"idle",
-      statsRows:[], statsQid:0, cursorRoom:"", pendingTab:""
+      statsRows:[], statsQid:0, qAnswers:{}, cursorRoom:"", pendingTab:""
     }
   };
 
@@ -643,6 +643,7 @@
       else if(a === "checkinStart") startCheckinFromForm();
       else if(a === "checkinSettle") settleCheckin();
       else if(a === "checkinSubmit") submitCheckin();
+      else if(a === "rollCall") doRollCall();
       else if(a === "archiveSession") archiveSession();
       else if(a === "flushQueue") flushQueueAction();
       else if(a === "viewAudit") openAuditModal();
@@ -1542,11 +1543,19 @@
     }
     var qbox = byId("cfLiveQuestionList");
     if(qbox){
-      cloud().fetchQuestions(0).then(function(rows){
+      cloud().fetchQuestions(0, {withAnswer:true}).then(function(rows){
+        var ansMap = {};
+        rows.forEach(function(r){
+          var a = Number(r && r.answer_index);
+          if(r && r.answer_index !== undefined && r.answer_index !== null && r.answer_index !== "" && a >= 0 && a < 4) ansMap[r.id] = a;
+        });
+        state.live.qAnswers = ansMap;
         qbox.innerHTML = rows.length ? rows.slice().reverse().map(function(r){
           var opts = parseOptions(r.options);
+          var hasAns = Object.prototype.hasOwnProperty.call(ansMap, r.id);
           return '<div class="cf-q-row"><b>#' + r.id + " " + esc(r.stem) + "</b>" +
             '<span class="cf-sub">' + opts.map(function(o, i){ return "ABCD"[i] + ". " + esc(o); }).join(" · ") + "</span>" +
+            '<span class="cf-sub">正确答案：' + (hasAns ? "ABCD"[ansMap[r.id]] : "未读取（云端未开放答案列）") + "</span>" +
             '<button type="button" class="cf-btn ghost" data-stats="' + r.id + '">答题统计</button>' +
             '<button type="button" class="cf-btn ghost" data-withdraw="' + r.id + '">撤回</button></div>';
         }).join("") : '<div class="cf-empty">暂无已发布题目</div>';
@@ -1561,7 +1570,7 @@
     try { var a = JSON.parse(raw || "[]"); return Array.isArray(a) ? a : []; } catch(e){ return []; }
   }
   /* ---------------- 答题统计与异常识别（MOD-05，FR-12 / FR-13） ---------------- */
-  function computeStats(rows){
+  function computeStats(rows, answerIndex){
     rows = Array.isArray(rows) ? rows : [];
     var earliest = {}, counts = [0, 0, 0, 0], total = 0;
     rows.forEach(function(r){
@@ -1575,7 +1584,16 @@
       if(c >= 0 && c < 4){ counts[c] += 1; total += 1; }
     });
     var ratios = counts.map(function(n){ return total ? Number((n / total).toFixed(4)) : 0; });
-    return {total: total, rawTotal: rows.length, counts: counts, ratios: ratios, empty: total === 0};
+    var out = {total: total, rawTotal: rows.length, counts: counts, ratios: ratios, empty: total === 0};
+    /* 传入正确答案序号时补充正确率；未传入保持原返回结构，兼容既有断言 */
+    var ai = Number(answerIndex);
+    if(answerIndex !== undefined && answerIndex !== null && answerIndex !== "" && ai >= 0 && ai < 4){
+      var correct = counts[ai] || 0;
+      out.answerIndex = ai;
+      out.correct = correct;
+      out.correctRatio = total ? Number((correct / total).toFixed(4)) : 0;
+    }
+    return out;
   }
   function detectAnomalies(rows){
     rows = Array.isArray(rows) ? rows : [];
@@ -1748,6 +1766,70 @@
     }).catch(function(err){ toast(err.message, "warn"); });
   }
 
+  /* ---------------- 可复现随机点名（FR-16） ----------------
+     种子 = 课堂号 + 日期（Asia/Shanghai）+ 次序；同一课堂、同一天、同一次序
+     对当前名单取模结果固定，供课堂当场复算与课后复核。 */
+  function fnv1a32(str){
+    var s = String(str == null ? "" : str);
+    var h = 0x811c9dc5;
+    for(var i = 0; i < s.length; i++){
+      h ^= s.charCodeAt(i);
+      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+    }
+    return h >>> 0;
+  }
+  function rollCallPick(students, room, date, round){
+    var list = Array.isArray(students) ? students.filter(function(s){ return s && (trim(s.学号) || trim(s.姓名)); }) : [];
+    if(!list.length) return null;
+    var r = Math.max(1, parseInt(round, 10) || 1);
+    var seed = (trim(room) || "default") + "|" + trim(date) + "|" + r;
+    var hash = fnv1a32(seed);
+    var idx = hash % list.length;
+    return {index: idx, student: list[idx], seed: seed, hash: hash, round: r, total: list.length};
+  }
+  function renderRollPane(){
+    var box = byId("cfRollBody");
+    if(!box) return;
+    var list = state.roster.学生 || [];
+    if(!list.length){
+      box.innerHTML = '<div class="cf-checkin-warn"><b>尚未导入选课名单</b>随机点名从当前名单中抽取，请先导入选课名单（含学号与姓名）。</div>' +
+        '<button type="button" class="cf-btn" data-cf-modal="import">导入选课名单</button>';
+      return;
+    }
+    var id = liveIdentity() || {};
+    var room = id.room || cloud().config.defaultRoom;
+    var date = todayShanghai();
+    box.innerHTML =
+      '<div class="cf-roll-rule">规则：以「课堂号 + 日期 + 次序」为公开种子，对名单 ' + list.length + ' 人取模；同一课堂、同一天、同一次序，任何人复算结果一致。</div>' +
+      '<div class="cf-roll-form">' +
+        '<label class="cf-field"><span>点名次序（同一天第几次点名，从 1 开始）</span><input id="cfRollRound" type="number" min="1" max="999" step="1" value="1"></label>' +
+        '<button type="button" class="cf-btn" data-cf-modal="rollCall">开始点名</button>' +
+      '</div>' +
+      '<p class="cf-sub">公开种子：<code>' + esc(room) + '|' + esc(date) + '|次序</code></p>' +
+      '<div id="cfRollResult" class="cf-roll-result" aria-live="polite"></div>';
+  }
+  function doRollCall(){
+    var list = state.roster.学生 || [];
+    if(!list.length){ toast("请先导入选课名单", "warn"); renderRollPane(); return; }
+    var roundEl = byId("cfRollRound");
+    var round = Math.max(1, parseInt(roundEl && roundEl.value, 10) || 1);
+    var id = liveIdentity() || {};
+    var room = id.room || cloud().config.defaultRoom;
+    var date = todayShanghai();
+    var pick = rollCallPick(list, room, date, round);
+    if(!pick) return;
+    var s = pick.student || {};
+    var box = byId("cfRollResult");
+    if(box){
+      box.innerHTML =
+        '<div class="cf-roll-name">' + esc(s.姓名 || "（未填）") + '</div>' +
+        '<div class="cf-roll-meta">学号 ' + esc(s.学号 || "—") + ' · ' + esc(s.专业 || "未填写") + ' · 第 ' + pick.round + ' 次（名单第 ' + (pick.index + 1) + ' / ' + pick.total + ' 位）</div>' +
+        '<div class="cf-roll-seed">种子：<code>' + esc(pick.seed) + '</code></div>';
+    }
+    if(roundEl) roundEl.value = String(pick.round + 1);
+    toast("点名结果：" + (s.姓名 || "—"));
+  }
+
   function openLivePanel(preferTab){
     var id = liveIdentity();
     if(!id) return openLiveEntry(preferTab);
@@ -1774,6 +1856,7 @@
         '<button type="button" class="cf-tab' + (startCheckin ? "" : " on") + '" role="tab" aria-selected="' + (startCheckin ? "false" : "true") + '" data-cf-tab="dm">弹幕管理</button>' +
         '<button type="button" class="cf-tab" role="tab" aria-selected="false" data-cf-tab="quiz">随堂题目</button>' +
         '<button type="button" class="cf-tab' + (startCheckin ? " on" : "") + '" role="tab" aria-selected="' + (startCheckin ? "true" : "false") + '" data-cf-tab="checkin">课堂签到</button>' +
+        '<button type="button" class="cf-tab" role="tab" aria-selected="false" data-cf-tab="roll">随机点名</button>' +
       '</div>' +
       '<div class="cf-tab-pane" data-cf-pane="dm"' + (startCheckin ? " hidden" : "") + '>' +
         '<h4 class="cf-h4">弹幕管理</h4><div id="cfLiveDmList" class="cf-live-list"><div class="cf-empty">加载中…</div></div>' +
@@ -1789,6 +1872,10 @@
       '</div>' +
       '<div class="cf-tab-pane" data-cf-pane="checkin"' + (startCheckin ? "" : " hidden") + '>' +
         '<div id="cfCheckinPanel"><div class="cf-empty">加载中…</div></div>' +
+      '</div>' +
+      '<div class="cf-tab-pane" data-cf-pane="roll" hidden>' +
+        '<h4 class="cf-h4">随机点名</h4>' +
+        '<div id="cfRollBody"></div>' +
       '</div>';
     var foot = '<button type="button" class="cf-btn ghost" data-cf-modal="close">关闭</button>';
     var m = openModal("课堂互动 · 教师端", body, foot);
@@ -1810,10 +1897,12 @@
     });
   }
   function showStats(qid){
+    var ansMap = state.live.qAnswers || {};
+    var ansIdx = Object.prototype.hasOwnProperty.call(ansMap, qid) ? ansMap[qid] : undefined;
     cloud().fetchAnswers(qid).then(function(rows){
       state.live.statsRows = rows;
       state.live.statsQid = qid;
-      var st = computeStats(rows);
+      var st = computeStats(rows, ansIdx);
       var anomalies = detectAnomalies(rows);
       var flagged = {};
       anomalies.forEach(function(a){
@@ -1826,7 +1915,11 @@
       } else {
         body += '<div class="cf-stats">' + ["A", "B", "C", "D"].map(function(k, i){
           return '<span class="cf-stat">' + k + " <b>" + st.counts[i] + "</b> 人（" + (st.ratios[i] * 100).toFixed(1) + "%）</span>";
-        }).join("") + "</div>";
+        }).join("") +
+          (st.correct !== undefined
+            ? '<span class="cf-stat cf-stat-correct">正确率 <b>' + (st.correctRatio * 100).toFixed(1) + "%</b>（答对 " + st.correct + "/" + st.total + "，正确答案 " + "ABCD"[st.answerIndex] + "）</span>"
+            : '<span class="cf-stat">正确率 <b>—</b>（未读取到答案列）</span>') +
+          "</div>";
       }
       if(anomalies.length){
         body += '<p class="cf-sub">⚠ ' + anomalies.length + " 组疑似异常（重复作答或昵称与伪 ID 冲突），待人工复核；仅标记，不自动处罚。</p>";
@@ -1861,6 +1954,9 @@
       if(name === "checkin"){
         if(byId("cfCheckinPanel")) ensureCheckinTeacherView();
         else renderStudentCheckinInfo();
+      } else if(name === "roll"){
+        stopCheckinWatch();
+        renderRollPane();
       } else {
         stopCheckinWatch();
       }
@@ -2109,6 +2205,7 @@
     detectAnomalies: detectAnomalies,
     exportCsv: exportCsv,
     getPseudoId: getPseudoId,
+    rollCallPick: rollCallPick,
     getLiveState: function(){ return state.live; },
     getCheckinState: function(){ return state.checkin; },
     recomputeSyncState: recomputeSyncState,

@@ -172,6 +172,9 @@
     if(/\.github\.io$/i.test(window.location.hostname)){
       state.localMode = true;
       state.localReason = "GitHub Pages 跨域受限，已启用本机演示数据";
+    } else if(window.CF_PREVIEW_LOCAL_CHECKIN){
+      state.localMode = true;
+      state.localReason = "单文件预览，已启用本机演示数据";
     }
   } catch(e){}
   function isNetworkError(err){
@@ -240,11 +243,19 @@
     localWrite(LOCAL_DM_KEY, list);
     return Promise.resolve([{id: found.id, visible: false}]);
   }
-  function localFetchQuestions(sinceId){
+  function localFetchQuestions(sinceId, withAnswer){
     var rm = roomOf(), n = parseInt(sinceId, 10) || 0;
     return localRead(LOCAL_Q_KEY).filter(function(r){
       return r && r.room === rm && r.published !== false && Number(r.id) > n;
-    }).sort(function(a, b){ return Number(a.id) - Number(b.id); }).slice(0, 100);
+    }).sort(function(a, b){ return Number(a.id) - Number(b.id); }).slice(0, 100).map(function(r){
+      /* 学生端（withAnswer 为假）不返回答案与解析，保持与云端列级权限一致的隔离口径 */
+      if(withAnswer) return r;
+      var copy = {};
+      Object.keys(r).forEach(function(k){
+        if(k !== "answer_index" && k !== "explanation") copy[k] = r[k];
+      });
+      return copy;
+    });
   }
   function localPublishQuestion(q){
     if(!state.identity || state.identity.role !== "teacher") return Promise.reject(new Error("仅教师可发布题目"));
@@ -438,20 +449,30 @@
       return localPublishQuestion(q);
     });
   }
-  function fetchQuestions(sinceId){
+  function fetchQuestions(sinceId, opts){
+    opts = opts || {};
     var n = parseInt(sinceId, 10) || 0;
     return cloudOrLocal(function(){
-      return ensureClient().then(function(c){
-        return c.database.from("cf_questions")
-          .select("id, room, stem, options, published, created_at")
-          .eq("room", roomOf())
-          .eq("published", true)
-          .gt("id", n)
-          .order("id", {ascending:true})
-          .limit(100);
+      function query(withAns){
+        return ensureClient().then(function(c){
+          return c.database.from("cf_questions")
+            .select("id, room, stem, options, published, created_at" + (withAns ? ", answer_index" : ""))
+            .eq("room", roomOf())
+            .eq("published", true)
+            .gt("id", n)
+            .order("id", {ascending:true})
+            .limit(100);
+        });
+      }
+      if(!opts.withAnswer) return query(false).then(unwrap);
+      /* 教师端统计正确率需要读取 answer_index；云端未开放该列时回退到旧查询，不中断列表 */
+      return query(true).catch(function(err){
+        var msg = String((err && err.message) || "");
+        if(/answer_index|column|permission|42501/i.test(msg)) return query(false);
+        throw err;
       }).then(unwrap);
     }, function(){
-      return localFetchQuestions(n);
+      return localFetchQuestions(n, !!opts.withAnswer);
     });
   }
   function withdrawQuestion(id){
