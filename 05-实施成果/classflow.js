@@ -1,6 +1,6 @@
 /* ===========================================================
    ClassFlow · 《信息系统分析与设计》课堂悬浮条
-   功能：名单导入 / 考勤状态标记 / 选课名单.json 生成 · 弹幕 · 练习入口
+   功能：名单导入 / 考勤状态标记 / 课堂签到 / 选课名单.json 生成 · 弹幕 · 练习入口
    依赖：无（原生 JS）；样式见 style.css 末尾 ClassFlow 段
    =========================================================== */
 (function(){
@@ -22,6 +22,9 @@
   var GH_TOKEN_KEY = "isad_classflow_github_token_v1";
   var STATUS = ["正常", "请假", "缺勤", "迟到", "早退", "其他"];
   var STATUS_CODE = {"正常":"normal", "请假":"leave", "缺勤":"absent", "迟到":"late", "早退":"early", "其他":"other"};
+  var ROSTER_FIELDS = ["序号", "学号", "姓名", "专业", "状态", "备注"];
+  var ROSTER_NOTE = "由 ClassFlow 悬浮条导入选课名单后生成。状态可选：正常 / 请假 / 缺勤 / 迟到 / 早退 / 其他。前四个字段为必备字段。";
+  var CHECKIN_KEY_PREFIX = "isad_classflow_checkin_v1:";
   var SEEDS = [
     "欢迎来到《信息系统分析与设计》课堂",
     "ClassFlow 弹幕已开启，请文明发言",
@@ -38,13 +41,14 @@
     danmakuOn: false,
     danmakuTimer: null,
     rosterView: {filter:"全部", keyword:""},
+    checkin: {session: null, timer: null, records: [], busy: false},
     xlsxPromise: null,
     githubToken: "",
     archivePromise: null,
     live: {
       dmStop:null, qStop:null, lastDm:0, lastQ:0, currentQ:0, dmList:[],
       seenIds:{}, seenOrder:[], failDm:0, failQ:0, syncState:"idle",
-      statsRows:[], statsQid:0, cursorRoom:""
+      statsRows:[], statsQid:0, cursorRoom:"", pendingTab:""
     }
   };
 
@@ -58,6 +62,21 @@
   }
   function trim(v){ return String(v == null ? "" : v).trim(); }
   function byId(id){ return document.getElementById(id); }
+  function pad2(n){ n = Number(n) || 0; return n < 10 ? "0" + n : "" + n; }
+  function fmtDateTime(d){
+    d = d instanceof Date ? d : new Date(d || Date.now());
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtClock(ms){
+    if(!isFinite(Number(ms))) return "";
+    var d = new Date(Number(ms));
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+  function fmtMmSs(sec){
+    sec = Math.max(0, Math.ceil(Number(sec) || 0));
+    return pad2(Math.floor(sec / 60)) + ":" + pad2(sec % 60);
+  }
   function baseHref(){
     try { return decodeURIComponent(location.pathname).indexOf("html教材") > -1 ? "" : "../html教材/"; }
     catch(e){ return ""; }
@@ -210,11 +229,22 @@
       return false;
     }
   }
-  function hasRoster(){ return state.roster.学生.length > 0; }
+  function hasRoster(){
+    if(state.roster.学生.length > 0) return true;
+    /* 兜底：页面重载或状态被重置时，重新从本机存储恢复名单 */
+    var local = loadLocal();
+    if(local && Array.isArray(local.学生) && local.学生.length){
+      state.roster = local;
+      return true;
+    }
+    return false;
+  }
   function rosterJson(){
     return JSON.stringify({
       课程: state.roster.课程 || "信息系统分析与设计",
       更新时间: state.roster.更新时间 || "",
+      字段说明: ROSTER_FIELDS.slice(),
+      说明: ROSTER_NOTE,
       学生: state.roster.学生.map(function(s){
         return {
           序号: Number(s.序号) || 0,
@@ -357,7 +387,7 @@
             备注: trim(s.备注)
           };
         });
-        state.roster.更新时间 = (data && data.更新时间) || new Date().toLocaleString("zh-CN");
+        state.roster.更新时间 = (data && data.更新时间) || fmtDateTime(new Date());
         saveLocal();
         refreshRosterRows();
         if(!silent) toast("已从仓库载入 " + arr.length + " 人");
@@ -609,6 +639,10 @@
       else if(a === "liveSend") sendLive();
       else if(a === "liveBack") openTeacherPanel(liveIdentity());
       else if(a === "liveRetry"){ toast("正在重试同步…"); startLiveSync(); }
+      else if(a === "goCheckin") goCheckin();
+      else if(a === "checkinStart") startCheckinFromForm();
+      else if(a === "checkinSettle") settleCheckin();
+      else if(a === "checkinSubmit") submitCheckin();
       else if(a === "archiveSession") archiveSession();
       else if(a === "flushQueue") flushQueueAction();
       else if(a === "viewAudit") openAuditModal();
@@ -646,6 +680,7 @@
     if(mb) mb.addEventListener("click", handle);
   }
   function openModal(title, bodyHtml, footHtml){
+    stopCheckinWatch();
     var m = ensureModal();
     state.lastFocus = document.activeElement;
     m.querySelector(".cf-modal-title").textContent = title;
@@ -665,6 +700,7 @@
     if(!state.modal || state.modal.hidden) return;
     state.modal.hidden = true;
     document.body.classList.remove("cf-lock");
+    stopCheckinWatch();
     stopLiveSync();   /* FR-10：关闭互动面板即停止轮询与可见性监听，避免定时器空转叠加 */
     if(state.lastFocus && typeof state.lastFocus.focus === "function") state.lastFocus.focus();
     state.lastFocus = null;
@@ -686,6 +722,16 @@
     var m = openModal("导入选课名单", body, foot);
     updateRepoState();
 
+    function parseRosterInput(auto){
+      var text = byId("cfInput").value;
+      if(!text.trim()){ if(!auto) toast("请先粘贴名单或选择文件", "warn"); return; }
+      var parsed;
+      try { parsed = parseRosterText(text); }
+      catch(err){ toast(err.message, "warn"); return; }
+      if(!parsed.rows.length){ toast("没有读到数据行", "warn"); return; }
+      renderPreview(parsed);
+      if(auto) toast("已识别 " + parsed.rows.length + " 行，请核对列映射后点击「确认导入」");
+    }
     byId("cfFile").addEventListener("change", function(e){
       var file = e.target.files && e.target.files[0];
       if(!file) return;
@@ -699,7 +745,7 @@
             if(!sheet) throw new Error("工作簿中没有工作表");
             var csv = XLSX.utils.sheet_to_csv(wb.Sheets[sheet], {blankrows:false});
             byId("cfInput").value = csv;
-            toast("已读取工作表“" + sheet + "”，请点击“解析并预览”");
+            parseRosterInput(true);   /* 选完文件直接进入预览，无需再点“解析并预览” */
           }).catch(function(err){
             toast("Excel 读取失败：" + err.message + "；可另存为 CSV 后导入", "warn");
           });
@@ -708,19 +754,11 @@
         reader.readAsArrayBuffer(file);
         return;
       }
-      reader.onload = function(){ byId("cfInput").value = String(reader.result || ""); toast("文件已读入，请点击“解析并预览”"); };
+      reader.onload = function(){ byId("cfInput").value = String(reader.result || ""); parseRosterInput(true); };
       reader.onerror = function(){ toast("文件读取失败", "warn"); };
       reader.readAsText(file, "UTF-8");
     });
-    byId("cfParse").addEventListener("click", function(){
-      var text = byId("cfInput").value;
-      if(!text.trim()){ toast("请先粘贴名单或选择文件", "warn"); return; }
-      var parsed;
-      try { parsed = parseRosterText(text); }
-      catch(err){ toast(err.message, "warn"); return; }
-      if(!parsed.rows.length){ toast("没有读到数据行", "warn"); return; }
-      renderPreview(parsed);
-    });
+    byId("cfParse").addEventListener("click", function(){ parseRosterInput(false); });
   }
   function renderPreview(parsed){
     var box = byId("cfPreview");
@@ -786,11 +824,12 @@
     if(!added){ toast("没有可导入的有效行，请检查列映射", "warn"); return; }
     list.forEach(function(s, i){ s.序号 = i + 1; });
     state.roster.学生 = list;
-    state.roster.更新时间 = new Date().toLocaleString("zh-CN");
+    state.roster.更新时间 = fmtDateTime(new Date());
     saveLocal();
     var json = rosterJson();
     downloadJson(json);
     showImportSuccess(added, json);
+    toast("已导入 " + added + " 条记录，名单共 " + list.length + " 人");
   }
   function showImportSuccess(added, json){
     var m = state.modal;
@@ -805,6 +844,7 @@
       '<button type="button" class="cf-btn ghost" data-cf-modal="localSave">写入本地目录</button>' +
       '<button type="button" class="cf-btn ghost" data-cf-modal="download">重新下载 JSON</button>' +
       '<button type="button" class="cf-btn ghost" data-cf-modal="roster">查看全班名单</button>' +
+      '<button type="button" class="cf-btn ghost" data-cf-modal="goCheckin">去课堂签到</button>' +
       '<button type="button" class="cf-btn ghost" data-cf-modal="close">关闭</button>';
     wireFoot();
   }
@@ -874,6 +914,7 @@
       '<p class="cf-sub" id="cfRepoState"></p>' +
       '<p class="cf-sub">状态与备注保存在本机浏览器；上传到线上仓库后全班可见。更新时间：' + esc(state.roster.更新时间 || "—") + "</p>";
     var foot =
+      '<button type="button" class="cf-btn" data-cf-modal="goCheckin">课堂签到</button>' +
       '<button type="button" class="cf-btn" data-cf-modal="save">上传到线上仓库</button>' +
       '<button type="button" class="cf-btn ghost" data-cf-modal="localSave">写入本地目录</button>' +
       '<button type="button" class="cf-btn ghost" data-cf-modal="download">下载 JSON</button>' +
@@ -893,7 +934,7 @@
         var i = parseInt(e.target.getAttribute("data-remark"), 10);
         if(state.roster.学生[i]){
           state.roster.学生[i].备注 = e.target.value;
-          state.roster.更新时间 = new Date().toLocaleString("zh-CN");
+          state.roster.更新时间 = fmtDateTime(new Date());
           saveLocal();
         }
       }
@@ -905,7 +946,7 @@
       if(!s) return;
       s.状态 = e.target.value;
       s.备注 = s.备注 || "";
-      state.roster.更新时间 = new Date().toLocaleString("zh-CN");
+      state.roster.更新时间 = fmtDateTime(new Date());
       saveLocal();
       e.target.className = "cf-status cf-s-" + (STATUS_CODE[s.状态] || "other");
       refreshRosterRows();
@@ -919,22 +960,365 @@
     });
   }
 
+  /* ---------------- 课堂签到（第二版新增） ----------------
+     场次信息只存教师端本机（含签到码、时间窗与宽限）；学生提交的签到记录走
+     ClassFlowCloud.sendCheckin/fetchCheckins（预览页由本机存储模拟，正式版走 cf_checkins）。 */
+  function checkinKey(room){ return CHECKIN_KEY_PREFIX + (trim(room) || "default"); }
+  function loadCheckinSession(room){
+    try {
+      var raw = localStorage.getItem(checkinKey(room));
+      var s = raw ? JSON.parse(raw) : null;
+      return s && s.id && s.code ? s : null;
+    } catch(e){ return null; }
+  }
+  function saveCheckinSession(session){
+    try {
+      localStorage.setItem(checkinKey(session.room), JSON.stringify(session));
+      return true;
+    } catch(e){
+      toast("本机存储不可用，签到状态无法保存", "warn");
+      return false;
+    }
+  }
+  function currentRoomId(){
+    var id = liveIdentity();
+    return (id && id.room) || (cloud() && cloud().config && cloud().config.defaultRoom) || "ISAD2503408015";
+  }
+  function checkinDeadline(session){
+    return (Number(session && session.startedAt) || 0) + (Number(session && session.totalSec) || 300) * 1000;
+  }
+  function checkinGraceDeadline(session){
+    return (Number(session && session.startedAt) || 0) + (Number(session && session.graceSec) || 120) * 1000;
+  }
+  function isCheckinOpen(session, now){
+    return !!session && session.status === "open" && (now || Date.now()) < checkinDeadline(session);
+  }
+  function makeCheckinCode(){
+    return String(Math.floor(Math.random() * 9000) + 1000);
+  }
+  function appendRemark(old, token){
+    old = trim(old);
+    if(!token) return old;
+    if(old.indexOf(token) >= 0) return old;
+    return old ? old + "；" + token : token;
+  }
+  function classifyCheckin(rec, session){
+    var t = Date.parse(rec && rec.created_at ? rec.created_at : "");
+    if(!isFinite(t)) t = Date.now();
+    return t <= checkinGraceDeadline(session) ? "正常" : "迟到";
+  }
+  function checkinRecordMap(records){
+    var map = {};
+    (records || []).forEach(function(r){
+      if(!r) return;
+      var sid = trim(r.student_no);
+      if(!sid) return;
+      var prev = map[sid];
+      if(!prev || String(r.created_at || "") < String(prev.created_at || "")) map[sid] = r;
+    });
+    return map;
+  }
+  function buildCheckinSnapshot(session, records){
+    var students = state.roster.学生 || [];
+    var map = checkinRecordMap(records || []);
+    var snap = {total: students.length, matched: 0, normal: 0, late: 0, absent: 0, leave: 0, early: 0, other: 0, pending: 0, pendingList: [], rows: []};
+    students.forEach(function(s){
+      var st = STATUS.indexOf(s.状态) > -1 ? s.状态 : "正常";
+      var sid = trim(s.学号);
+      var rec = sid ? map[sid] : null;
+      if(st === "请假") snap.leave++;
+      else if(st === "早退") snap.early++;
+      else if(st === "其他") snap.other++;
+      if(rec){
+        if(trim(rec.student_name) !== trim(s.姓名)){
+          snap.pending++;
+          snap.pendingList.push({sid: sid, name: trim(rec.student_name), reason: "姓名与名单不一致（名单：" + trim(s.姓名) + "）", at: rec.created_at});
+          return;
+        }
+        if(st === "请假" || st === "早退" || st === "其他"){
+          snap.matched++;
+          snap.pending++;
+          snap.pendingList.push({sid: sid, name: s.姓名, reason: "状态冲突：原状态“" + st + "”，结算不覆盖", at: rec.created_at});
+          return;
+        }
+        var cls = classifyCheckin(rec, session);
+        snap.matched++;
+        if(cls === "正常") snap.normal++; else snap.late++;
+        snap.rows.push({sid: sid, name: s.姓名, status: cls, at: rec.created_at});
+      } else if(st === "正常" || st === "缺勤"){
+        snap.absent++;
+        snap.rows.push({sid: sid, name: s.姓名, status: "未签到", at: ""});
+      } else {
+        snap.rows.push({sid: sid, name: s.姓名, status: st, at: ""});
+      }
+    });
+    var rosterIds = {};
+    students.forEach(function(s){ rosterIds[trim(s.学号)] = true; });
+    Object.keys(map).forEach(function(sid){
+      if(rosterIds[sid]) return;
+      var r = map[sid];
+      snap.pending++;
+      snap.pendingList.push({sid: sid, name: trim(r.student_name), reason: "学号不在名单中", at: r.created_at});
+    });
+    return snap;
+  }
+  function teacherCheckinFormHtml(){
+    if(!hasRoster()){
+      return '<h4 class="cf-h4">发起课堂签到</h4>' +
+        '<div class="cf-checkin-warn"><b>尚未导入选课名单</b>当前名单为 0 人，导入名单后才能生成签到码。</div>' +
+        '<button type="button" class="cf-btn" data-cf-modal="import">导入选课名单</button>';
+    }
+    var totalOpts = [["3", "3 分钟"], ["5", "5 分钟"], ["10", "10 分钟"]].map(function(p){
+      return '<option value="' + p[0] + '"' + (p[0] === "5" ? " selected" : "") + ">" + p[1] + "</option>";
+    }).join("");
+    var graceOpts = [["1", "1 分钟"], ["2", "2 分钟"], ["3", "3 分钟"]].map(function(p){
+      return '<option value="' + p[0] + '"' + (p[0] === "2" ? " selected" : "") + ">" + p[1] + "</option>";
+    }).join("");
+    return '<h4 class="cf-h4">发起课堂签到</h4>' +
+      '<p class="cf-sub">名单共 <b>' + (state.roster.学生 || []).length + '</b> 人。默认前 2 分钟内签到记为「正常」，到 5 分钟结束，之后签到记为「迟到」；结束时自动把未签到的「正常」改为「缺勤」，原「请假 / 早退 / 其他」保留。</p>' +
+      '<div class="cf-checkin-form">' +
+        '<label class="cf-field"><span>签到总时长</span><select id="cfCheckinTotal">' + totalOpts + '</select></label>' +
+        '<label class="cf-field"><span>正常签到时限</span><select id="cfCheckinGrace">' + graceOpts + '</select></label>' +
+      '</div>' +
+      '<button type="button" class="cf-btn" data-cf-modal="checkinStart">生成签到码并开始</button>' +
+      '<p class="cf-sub" style="margin-top:10px">发起后页面显示 4 位签到码；学生在「互动 → 学生端 → 课堂签到」填写学号、姓名和签到码。</p>';
+  }
+  function ensureCheckinTeacherView(){
+    renderCheckinTeacherPanel();
+    var session = loadCheckinSession(currentRoomId());
+    if(isCheckinOpen(session, Date.now())) startCheckinWatch();
+    else stopCheckinWatch();
+  }
+  function startCheckinWatch(){
+    stopCheckinWatch();
+    state.checkin.timer = setInterval(function(){
+      var s = loadCheckinSession(currentRoomId());
+      if(!s || s.status !== "open"){ stopCheckinWatch(); return; }
+      renderCheckinTeacherPanel();
+    }, 2000);
+  }
+  function stopCheckinWatch(){
+    if(state.checkin.timer){ clearInterval(state.checkin.timer); state.checkin.timer = null; }
+  }
+  function renderCheckinTeacherPanel(){
+    var box = byId("cfCheckinPanel");
+    if(!box) return;
+    var room = currentRoomId();
+    var session = loadCheckinSession(room);
+    state.checkin.session = session;
+    if(!session){
+      box.innerHTML = teacherCheckinFormHtml();
+      return;
+    }
+    var now = Date.now();
+    var remain = Math.max(0, Math.floor((checkinDeadline(session) - now) / 1000));
+    var open = isCheckinOpen(session, now);
+    cloud().fetchCheckins(session.id, room).then(function(records){
+      if(!byId("cfCheckinPanel")) return;
+      records = Array.isArray(records) ? records : [];
+      state.checkin.records = records;
+      var snap = buildCheckinSnapshot(session, records);
+      var html = "";
+      if(session.status === "open"){
+        html += '<div class="cf-checkin-hero">' +
+          '<div><div class="cf-sub" style="margin:0">签到码</div><div class="cf-checkin-code" id="cfCheckinDisplayCode">' + esc(session.code) + '</div></div>' +
+          '<div class="cf-checkin-status"><b>' + (open ? "签到进行中" : "已到结束时间，待结算") + '</b>' +
+          '<div class="cf-sub" id="cfCheckinCountdown">' + (open ? "剩余 " + fmtMmSs(remain) + "（前 " + Math.round((Number(session.graceSec) || 120) / 60) + " 分钟内记为正常）" : "已到结束时间，请点击「结束签到并结算」") + '</div>' +
+          '<div class="cf-sub">课堂 ' + esc(room) + ' · 发起于 ' + esc(fmtClock(session.startedAt)) + '</div></div></div>';
+      } else {
+        var sm = session.summary || {};
+        html += '<h4 class="cf-h4">签到已结束</h4>' +
+          '<p class="cf-sub">结算于 ' + esc(session.settledAt ? fmtDateTime(new Date(session.settledAt)) : "—") +
+          '：正常 ' + (sm.normal || 0) + " · 迟到 " + (sm.late || 0) + " · 缺勤 " + (sm.absent || 0) +
+          " · 原状态保留 " + (sm.preserved || 0) + " · 待核对 " + (sm.conflict || 0) + " · 未匹配 " + (sm.unmatched || 0) + '</p>';
+      }
+      html += '<div class="cf-stats">' + [
+        ["应到", snap.total], ["已签到", snap.matched], ["正常", snap.normal], ["迟到", snap.late],
+        ["未签到", snap.absent], ["请假", snap.leave], ["早退", snap.early], ["其他", snap.other], ["待核对", snap.pending]
+      ].map(function(p){ return '<span class="cf-stat">' + p[0] + " <b>" + p[1] + "</b></span>"; }).join("") + '</div>';
+      if(snap.pendingList.length){
+        html += '<div class="cf-checkin-warn"><b>待核对</b>' + snap.pendingList.map(function(p){
+          return '<div class="cf-dm-row"><span class="cf-dm-nick">' + esc(p.sid) + " " + esc(p.name) + '</span><span class="cf-dm-text">' +
+            esc(p.reason) + (p.at ? " · " + esc(fmtClock(Date.parse(p.at))) : "") + "</span></div>";
+        }).join("") + "</div>";
+      }
+      html += '<div class="cf-live-list cf-checkin-list" id="cfCheckinList">' + (snap.rows.length ? snap.rows.map(function(r){
+        var cls = (r.status === "正常" || r.status === "迟到") ? " cf-checkin-ok" : (r.status === "未签到" ? " cf-checkin-bad" : " cf-checkin-mute");
+        return '<div class="cf-dm-row"><span class="cf-dm-nick">' + esc(r.sid) + " " + esc(r.name) + '</span><span class="cf-dm-text' + cls + '">' +
+          esc(r.status) + (r.at ? " · " + esc(fmtClock(Date.parse(r.at))) : "") + "</span></div>";
+      }).join("") : '<div class="cf-empty">名单为空，请先导入选课名单</div>') + "</div>";
+      if(session.status === "open"){
+        html += '<div class="cf-checkin-actions"><button type="button" class="cf-btn" data-cf-modal="checkinSettle">结束签到并结算</button>' +
+          '<span class="cf-sub">结算后更新名单的「状态」「备注」，可回到「名」查看或下载 选课名单.json。</span></div>';
+      } else {
+        html += teacherCheckinFormHtml();
+      }
+      box.innerHTML = html;
+    }).catch(function(err){
+      if(!byId("cfCheckinPanel")) return;
+      box.innerHTML = '<div class="cf-empty">签到数据读取失败：' + esc((err && err.message) || "未知错误") + '</div>';
+    });
+  }
+  function startCheckinFromForm(){
+    if(!hasRoster()){ toast("请先导入选课名单，再发起签到", "warn"); openImport(); return; }
+    var id = liveIdentity();
+    if(!id || id.role !== "teacher"){ toast("仅教师可发起签到", "warn"); return; }
+    var totalEl = byId("cfCheckinTotal"), graceEl = byId("cfCheckinGrace");
+    var total = totalEl ? parseInt(totalEl.value, 10) : 5;
+    var grace = graceEl ? parseInt(graceEl.value, 10) : 2;
+    if(!(total > 0) || !(grace > 0) || grace > total){ toast("正常签到时限不能超过签到总时长", "warn"); return; }
+    var session = {
+      id: "cs_" + Date.now(),
+      room: currentRoomId(),
+      code: makeCheckinCode(),
+      startedAt: Date.now(),
+      graceSec: grace * 60,
+      totalSec: total * 60,
+      status: "open"
+    };
+    saveCheckinSession(session);
+    state.checkin.session = session;
+    toast("签到已开始，签到码 " + session.code);
+    ensureCheckinTeacherView();
+  }
+  function settleCheckin(){
+    var room = currentRoomId();
+    var session = state.checkin.session || loadCheckinSession(room);
+    if(!session){ toast("当前没有签到场次", "warn"); return; }
+    if(state.checkin.busy) return;
+    if(!hasRoster()){ toast("请先导入选课名单", "warn"); return; }
+    state.checkin.busy = true;
+    cloud().fetchCheckins(session.id, room).then(function(records){
+      records = Array.isArray(records) ? records : [];
+      if(!records.length){
+        var ok = true;
+        try { ok = window.confirm("当前还没有任何签到记录，结算后名单中「正常」将标记为「缺勤」。确定继续吗？"); } catch(e){ ok = true; }
+        if(!ok){ state.checkin.busy = false; return; }
+      }
+      var map = checkinRecordMap(records);
+      var counts = {normal: 0, late: 0, absent: 0, preserved: 0, conflict: 0, unmatched: 0};
+      var updatedAt = fmtDateTime(new Date());
+      var rosterIds = {};
+      (state.roster.学生 || []).forEach(function(s){
+        var sid = trim(s.学号);
+        rosterIds[sid] = true;
+        var st = STATUS.indexOf(s.状态) > -1 ? s.状态 : "正常";
+        var rec = sid ? map[sid] : null;
+        if(rec && trim(rec.student_name) === trim(s.姓名)){
+          var cls = classifyCheckin(rec, session);
+          var tm = fmtClock(Date.parse(rec.created_at));
+          if(st === "请假" || st === "早退" || st === "其他"){
+            counts.conflict++;
+            s.备注 = appendRemark(s.备注, "签到 " + tm + "（原状态：" + st + "，未覆盖）");
+          } else {
+            s.状态 = cls;
+            s.备注 = appendRemark(s.备注, (cls === "迟到" ? "迟到签到 " : "签到 ") + tm);
+            if(cls === "正常") counts.normal++; else counts.late++;
+          }
+        } else if(rec){
+          counts.conflict++;
+          s.备注 = appendRemark(s.备注, "签到 " + fmtClock(Date.parse(rec.created_at)) + "（姓名不一致，未覆盖）");
+        } else if(st === "正常" || st === "缺勤"){
+          s.状态 = "缺勤";
+          s.备注 = appendRemark(s.备注, "未签到");
+          counts.absent++;
+        } else {
+          counts.preserved++;
+        }
+      });
+      Object.keys(map).forEach(function(sid){
+        if(!rosterIds[sid]) counts.unmatched++;
+      });
+      state.roster.更新时间 = updatedAt;
+      saveLocal();
+      session.status = "closed";
+      session.closedAt = Date.now();
+      session.settledAt = Date.now();
+      session.summary = {normal: counts.normal, late: counts.late, absent: counts.absent, preserved: counts.preserved, conflict: counts.conflict, unmatched: counts.unmatched, records: records.length};
+      state.checkin.session = session;
+      saveCheckinSession(session);
+      stopCheckinWatch();
+      renderCheckinTeacherPanel();
+      toast("签到已结算：正常 " + counts.normal + " · 迟到 " + counts.late + " · 缺勤 " + counts.absent + (counts.preserved ? " · 保留 " + counts.preserved : "") + (counts.conflict ? " · 待核对 " + counts.conflict : ""));
+      state.checkin.busy = false;
+    }).catch(function(err){
+      state.checkin.busy = false;
+      toast("结算失败：" + ((err && err.message) || "未知错误"), "warn");
+    });
+  }
+  function studentCheckinInfoHtml(){
+    var room = currentRoomId();
+    var s = loadCheckinSession(room);
+    var now = Date.now();
+    if(!s) return '<div class="cf-checkin-banner cf-checkin-mute">当前没有进行中的签到，请等待教师发起。</div>';
+    if(s.status !== "open") return '<div class="cf-checkin-banner cf-checkin-mute">本场签到已结束。</div>';
+    if(now >= checkinDeadline(s)) return '<div class="cf-checkin-banner cf-checkin-mute">签到已到截止时间，等待教师结算。</div>';
+    return '<div class="cf-checkin-banner">课堂 <b>' + esc(room) + '</b> 签到进行中，截止 <b>' + esc(fmtClock(checkinDeadline(s))) +
+      '</b>；前 ' + Math.round((Number(s.graceSec) || 120) / 60) + ' 分钟内签到记为「正常」，之后记为「迟到」。</div>';
+  }
+  function renderStudentCheckinInfo(){
+    var box = byId("cfStudentCheckinInfo");
+    if(box) box.innerHTML = studentCheckinInfoHtml();
+  }
+  function submitCheckin(){
+    var sidEl = byId("cfCheckinSid"), nameEl = byId("cfCheckinName"), codeEl = byId("cfCheckinCode"), msg = byId("cfCheckinMsg");
+    if(!sidEl || !nameEl || !codeEl) return;
+    var sid = trim(sidEl.value), name = trim(nameEl.value), code = trim(codeEl.value);
+    function say(text, cls){
+      if(msg){
+        msg.className = "cf-checkin-msg" + (cls ? " " + cls : "");
+        msg.textContent = text;
+      }
+    }
+    if(!sid){ say("请填写学号", "err"); return; }
+    if(!name){ say("请填写姓名", "err"); return; }
+    if(!/^\d{4}$/.test(code)){ say("请输入 4 位数字签到码", "err"); return; }
+    var room = currentRoomId();
+    var session = loadCheckinSession(room);
+    var now = Date.now();
+    if(!session){ say("当前没有进行中的签到", "err"); return; }
+    if(session.status !== "open" || now >= checkinDeadline(session)){ say("签到已结束，无法提交", "err"); return; }
+    if(String(session.code) !== code){ say("签到码不正确", "err"); return; }
+    if(!cloud()){ say("互动模块未加载", "err"); return; }
+    say("正在提交…", "");
+    cloud().sendCheckin({room: room, sessionId: session.id, code: code, studentNo: sid, studentName: name}).then(function(rec){
+      if(Array.isArray(rec)) rec = rec[0];
+      if(!rec) throw new Error("签到记录未返回");
+      var cls = classifyCheckin(rec, session);
+      var t = rec.created_at ? fmtClock(Date.parse(rec.created_at)) : fmtClock(Date.now());
+      say("✓ 签到成功：" + name + "（" + sid + "），状态：" + cls + "，时间：" + t, "ok");
+      toast("签到成功：" + cls);
+    }).catch(function(err){
+      var text = (err && err.message) || "提交失败";
+      if(err && err.code === "DUPLICATE") text = "该学号已签到，无需重复提交";
+      say(text, "err");
+      toast(text, "warn");
+    });
+  }
+  function goCheckin(){
+    var id = liveIdentity();
+    if(id && id.role === "teacher") openTeacherPanel(id, "checkin");
+    else openLiveEntry("checkin");
+  }
+
   /* ---------------- 云端师生互动 ---------------- */
   function hasCloud(){ return !!cloud(); }
   function liveIdentity(){ return hasCloud() ? cloud().getIdentity() : null; }
 
-  function openLiveEntry(){
+  function openLiveEntry(preferTab){
     if(!hasCloud()){ toast("互动模块未加载", "warn"); return; }
     var id = liveIdentity();
-    if(id){ openLivePanel(); return; }
+    if(id && !preferTab){ openLivePanel(); return; }
+    if(id && preferTab === "checkin" && id.role === "teacher"){ openTeacherPanel(id, "checkin"); return; }
+    state.live.pendingTab = preferTab || "";
     var body =
       '<p class="cf-sub">输入课堂号与昵称即可进入；同一课堂号内学生弹幕与答题实时汇聚到教师端（约 2 秒同步）。</p>' +
       '<label class="cf-field"><span>身份</span><select id="cfLiveRole">' +
         '<option value="student">学生（发弹幕 / 答题）</option>' +
         '<option value="teacher">教师（发布题目 / 管理弹幕）</option>' +
       '</select></label>' +
-      '<label class="cf-field"><span>课堂号</span><input id="cfLiveRoom" type="text" maxlength="24" value="' + esc(cloud().config.defaultRoom) + '" placeholder="ISAD"></label>' +
-      '<label class="cf-field"><span>昵称 / 姓名</span><input id="cfLiveName" type="text" maxlength="40" placeholder="例如：张三"></label>' +
+      '<label class="cf-field"><span>课堂号</span><input id="cfLiveRoom" type="text" maxlength="24" value="' + esc(cloud().config.defaultRoom) + '" placeholder="例如：ISAD2503408015"></label>' +
+      '<label class="cf-field"><span>昵称 / 姓名</span><input id="cfLiveName" type="text" maxlength="40" placeholder="化名，例如：张三 / 李四 / 王小明"></label>' +
       '<div id="cfTeacherGate" hidden><label class="cf-field"><span>教师口令</span><input id="cfTeacherCode" type="password" autocomplete="off" placeholder="教师演示口令"></label>' +
       '<p class="cf-sub">教师口令仅用于本机切换演示角色，不写入云端、不作安全鉴权。</p></div>';
     var foot =
@@ -942,6 +1326,8 @@
       '<button type="button" class="cf-btn" data-cf-modal="liveEnter">进入课堂</button>';
     openModal("进入课堂互动", body, foot);
     var role = byId("cfLiveRole");
+    if(preferTab === "checkin") role.value = "teacher";
+    byId("cfTeacherGate").hidden = role.value !== "teacher";
     role.addEventListener("change", function(){ byId("cfTeacherGate").hidden = role.value !== "teacher"; });
   }
   function enterLive(){
@@ -953,8 +1339,10 @@
       toast("教师口令不正确", "warn"); return;
     }
     cloud().setIdentity(role, room, name);
+    var prefer = state.live.pendingTab || "";
+    state.live.pendingTab = "";
     startLiveSync();
-    openLivePanel();
+    openLivePanel(prefer);
     toast("已进入课堂：" + (room || cloud().config.defaultRoom));
   }
   /* ---------------- 同步健壮化（MOD-04，FR-07–FR-11） ---------------- */
@@ -1350,14 +1738,15 @@
     }).catch(function(err){ toast(err.message, "warn"); });
   }
 
-  function openLivePanel(){
+  function openLivePanel(preferTab){
     var id = liveIdentity();
-    if(!id) return openLiveEntry();
+    if(!id) return openLiveEntry(preferTab);
     startLiveSync();
-    if(id.role === "teacher") openTeacherPanel(id);
-    else openStudentPanel(id);
+    if(id.role === "teacher") openTeacherPanel(id, preferTab);
+    else openStudentPanel(id, preferTab);
   }
-  function openTeacherPanel(id){
+  function openTeacherPanel(id, initialTab){
+    var startCheckin = initialTab === "checkin";
     var room = id.room || cloud().config.defaultRoom;
     var today = todayShanghai();
     var body =
@@ -1371,15 +1760,30 @@
         '<button type="button" class="cf-btn ghost" data-cf-modal="viewAudit">归档审计</button>' +
         '<div id="cfArchiveStatus" class="cf-sub" aria-live="polite"></div>' +
       '</div>' +
-      '<h4 class="cf-h4">发布随堂题</h4>' +
-      '<label class="cf-field"><span>题干</span><textarea id="cfQStem" rows="2" maxlength="500" placeholder="例如：需求分析阶段的核心产出是什么？"></textarea></label>' +
-      '<label class="cf-field"><span>选项（每行一个，A/B/C/D）</span><textarea id="cfQOpts" rows="4" placeholder="需求规格说明书&#10;项目计划&#10;测试报告&#10;用户手册"></textarea></label>' +
-      '<label class="cf-field"><span>正确答案</span><select id="cfQAnswer"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select></label>' +
-      '<button type="button" class="cf-btn" data-cf-modal="livePublish">发布题目</button>' +
-      '<h4 class="cf-h4">弹幕管理</h4><div id="cfLiveDmList" class="cf-live-list"><div class="cf-empty">加载中…</div></div>' +
-      '<h4 class="cf-h4">已发布题目</h4><div id="cfLiveQuestionList" class="cf-live-list"><div class="cf-empty">加载中…</div></div>';
+      '<div class="cf-tabs" role="tablist" aria-label="教师课堂工具">' +
+        '<button type="button" class="cf-tab' + (startCheckin ? "" : " on") + '" role="tab" aria-selected="' + (startCheckin ? "false" : "true") + '" data-cf-tab="dm">弹幕管理</button>' +
+        '<button type="button" class="cf-tab" role="tab" aria-selected="false" data-cf-tab="quiz">随堂题目</button>' +
+        '<button type="button" class="cf-tab' + (startCheckin ? " on" : "") + '" role="tab" aria-selected="' + (startCheckin ? "true" : "false") + '" data-cf-tab="checkin">课堂签到</button>' +
+      '</div>' +
+      '<div class="cf-tab-pane" data-cf-pane="dm"' + (startCheckin ? " hidden" : "") + '>' +
+        '<h4 class="cf-h4">弹幕管理</h4><div id="cfLiveDmList" class="cf-live-list"><div class="cf-empty">加载中…</div></div>' +
+        '<p class="cf-sub">这里只处理学生弹幕（查看 / 隐藏）；发布题目、查看答题统计请切换到「随堂题目」。</p>' +
+      '</div>' +
+      '<div class="cf-tab-pane" data-cf-pane="quiz" hidden>' +
+        '<h4 class="cf-h4">发布随堂题</h4>' +
+        '<label class="cf-field"><span>题干</span><textarea id="cfQStem" rows="2" maxlength="500" placeholder="例如：需求分析阶段的核心产出是什么？"></textarea></label>' +
+        '<label class="cf-field"><span>选项（每行一个，A/B/C/D）</span><textarea id="cfQOpts" rows="4" placeholder="需求规格说明书&#10;项目计划&#10;测试报告&#10;用户手册"></textarea></label>' +
+        '<label class="cf-field"><span>正确答案</span><select id="cfQAnswer"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select></label>' +
+        '<button type="button" class="cf-btn" data-cf-modal="livePublish">发布题目</button>' +
+        '<h4 class="cf-h4">已发布题目</h4><div id="cfLiveQuestionList" class="cf-live-list"><div class="cf-empty">加载中…</div></div>' +
+      '</div>' +
+      '<div class="cf-tab-pane" data-cf-pane="checkin"' + (startCheckin ? "" : " hidden") + '>' +
+        '<div id="cfCheckinPanel"><div class="cf-empty">加载中…</div></div>' +
+      '</div>';
     var foot = '<button type="button" class="cf-btn ghost" data-cf-modal="close">关闭</button>';
-    openModal("课堂互动 · 教师端", body, foot);
+    var m = openModal("课堂互动 · 教师端", body, foot);
+    wireTabs(m);
+    if(startCheckin) ensureCheckinTeacherView();
     updateSyncBar();
     loadArchive().then(updateArchiveBar).catch(function(){});
     refreshTeacherList();
@@ -1429,16 +1833,61 @@
         '<button type="button" class="cf-btn ghost" data-cf-modal="statsCsv">导出统计 CSV</button>');
     }).catch(function(err){ toast(err.message, "warn"); });
   }
-  function openStudentPanel(id){
+  function wireTabs(m){
+    var mb = m && m.querySelector(".cf-modal-body");
+    if(!mb) return;
+    mb.addEventListener("click", function(e){
+      var tab = e.target.closest ? e.target.closest("[data-cf-tab]") : null;
+      if(!tab || !mb.contains(tab)) return;
+      var name = tab.getAttribute("data-cf-tab");
+      Array.prototype.forEach.call(mb.querySelectorAll("[data-cf-tab]"), function(t){
+        var on = t === tab;
+        t.classList.toggle("on", on);
+        t.setAttribute("aria-selected", String(on));
+      });
+      Array.prototype.forEach.call(mb.querySelectorAll("[data-cf-pane]"), function(pn){
+        pn.hidden = pn.getAttribute("data-cf-pane") !== name;
+      });
+      if(name === "checkin"){
+        if(byId("cfCheckinPanel")) ensureCheckinTeacherView();
+        else renderStudentCheckinInfo();
+      } else {
+        stopCheckinWatch();
+      }
+    });
+  }
+  function openStudentPanel(id, initialTab){
+    var startCheckin = initialTab === "checkin";
     var body =
       '<div class="cf-live-head"><span class="cf-badge">学生端</span> 课堂 ' + esc(id.room || cloud().config.defaultRoom) + ' · ' + esc(id.nickname) +
       ' <button type="button" class="cf-btn ghost" data-cf-modal="liveSwitch">切换身份</button></div>' +
       '<div class="cf-sub" id="cfSyncBar" aria-live="polite">● 同步正常（2 秒）</div>' +
-      '<label class="cf-field"><span>发送弹幕到教师端</span><input id="cfLiveDmText" type="text" maxlength="200" placeholder="输入弹幕，回车发送"></label>' +
-      '<button type="button" class="cf-btn" data-cf-modal="liveSend">发送弹幕</button>' +
-      '<h4 class="cf-h4">当前题目</h4><div id="cfLiveQuestion" class="cf-q-card"><div class="cf-empty">等待教师发布题目…</div></div>' +
-      '<p class="cf-sub">弹幕与题目每 2 秒自动同步；同步连续失败 3 次会暂停并提示重试。</p>';
-    openModal("课堂互动 · 学生端", body, '<button type="button" class="cf-btn ghost" data-cf-modal="close">关闭</button>');
+      '<div class="cf-tabs" role="tablist" aria-label="学生课堂互动">' +
+        '<button type="button" class="cf-tab' + (startCheckin ? "" : " on") + '" role="tab" aria-selected="' + (startCheckin ? "false" : "true") + '" data-cf-tab="dm">课堂弹幕</button>' +
+        '<button type="button" class="cf-tab" role="tab" aria-selected="false" data-cf-tab="quiz">随堂答题</button>' +
+        '<button type="button" class="cf-tab' + (startCheckin ? " on" : "") + '" role="tab" aria-selected="' + (startCheckin ? "true" : "false") + '" data-cf-tab="checkin">课堂签到</button>' +
+      '</div>' +
+      '<div class="cf-tab-pane" data-cf-pane="dm"' + (startCheckin ? " hidden" : "") + '>' +
+        '<label class="cf-field"><span>发送弹幕到教师端</span><input id="cfLiveDmText" type="text" maxlength="200" placeholder="输入弹幕，回车发送"></label>' +
+        '<button type="button" class="cf-btn" data-cf-modal="liveSend">发送弹幕</button>' +
+        '<p class="cf-sub">弹幕每 2 秒自动同步；同步连续失败 3 次会暂停并提示重试。答题请切换到「随堂答题」。</p>' +
+      '</div>' +
+      '<div class="cf-tab-pane" data-cf-pane="quiz" hidden>' +
+        '<h4 class="cf-h4">当前题目</h4><div id="cfLiveQuestion" class="cf-q-card"><div class="cf-empty">等待教师发布题目…</div></div>' +
+        '<p class="cf-sub">教师发布题目后会自动出现在这里；选择 A/B/C/D 提交，结果由教师端统计。</p>' +
+      '</div>' +
+      '<div class="cf-tab-pane" data-cf-pane="checkin"' + (startCheckin ? "" : " hidden") + '>' +
+        '<div id="cfStudentCheckinInfo">' + studentCheckinInfoHtml() + '</div>' +
+        '<label class="cf-field"><span>学号</span><input id="cfCheckinSid" type="text" maxlength="24" autocomplete="off" placeholder="例如：9926010001"></label>' +
+        '<label class="cf-field"><span>姓名</span><input id="cfCheckinName" type="text" maxlength="40" autocomplete="off" placeholder="例如：张三"></label>' +
+        '<label class="cf-field"><span>签到码（4 位数字，由教师端显示）</span><input id="cfCheckinCode" type="text" maxlength="8" inputmode="numeric" autocomplete="off" placeholder="例如：4821"></label>' +
+        '<button type="button" class="cf-btn" data-cf-modal="checkinSubmit">提交签到</button>' +
+        '<div id="cfCheckinMsg" class="cf-checkin-msg" aria-live="polite"></div>' +
+        '<p class="cf-sub">签到时间以服务器时间为准，判定「正常」或「迟到」；同一学号在同一场次只能签到一次。</p>' +
+      '</div>';
+    var m = openModal("课堂互动 · 学生端", body, '<button type="button" class="cf-btn ghost" data-cf-modal="close">关闭</button>');
+    wireTabs(m);
+    if(startCheckin) renderStudentCheckinInfo();
     updateSyncBar();
     var f = byId("cfLiveDmText");
     f.addEventListener("keydown", function(e){ if(e.key === "Enter"){ e.preventDefault(); sendLive(); } });
@@ -1534,23 +1983,98 @@
   }
 
   /* ---------------- 练习入口 ---------------- */
-  function openPractice(){
-    var titles = [
-      "信息系统与智能体概述", "规划与可行性", "需求分析", "总体设计与架构",
-      "知识库与提示词", "记忆与多模态", "工作流与多智能体", "低代码与 AI 编程", "实施测试与项目管理"
-    ];
-    var cards = titles.map(function(t, i){
+  var PRACTICE_TITLES = [
+    "信息系统与智能体概述", "规划与可行性", "需求分析", "总体设计与架构",
+    "知识库与提示词", "记忆与多模态", "工作流与多智能体", "低代码与 AI 编程", "实施测试与项目管理"
+  ];
+  function practiceBank(){
+    var b = window.CF_PRACTICE_BANK;
+    return b && typeof b === "object" ? b : null;
+  }
+  function practiceHomeHtml(bank){
+    var cards = PRACTICE_TITLES.map(function(t, i){
       var n = i + 1 < 10 ? "0" + (i + 1) : String(i + 1);
-      return '<a class="cf-practice-card" href="' + baseHref() + 'ch' + n + '.html"><b>第 ' + n + " 章</b>" + esc(t) + "</a>";
+      var key = "ch" + n;
+      if(bank && bank[key]) {
+        return '<button type="button" class="cf-practice-card" data-practice-ch="' + key + '"><b>第 ' + n + " 章 · 可练习</b>" + esc(t) + "</button>";
+      }
+      return '<a class="cf-practice-card" href="' + baseHref() + key + '.html"><b>第 ' + n + " 章</b>" + esc(t) + "</a>";
     }).join("");
-    var body =
-      '<p class="cf-sub">九章练习与实验入口均来自教材现有页面，点击即可打开。</p>' +
-      '<div class="cf-practice-grid">' + cards +
-        '<a class="cf-practice-card" href="' + baseHref() + 'lab-redesign.html"><b>实验体系</b>抗 AI 代做四机制</a>' +
-        '<a class="cf-practice-card" href="' + baseHref() + 'project-packs.html"><b>场景项目包</b>三套贯穿式项目</a>' +
-        '<a class="cf-practice-card" href="' + baseHref() + '课程实验环境.html"><b>实验环境</b>平台与工具说明</a>' +
-      "</div>";
-    openModal("练习入口", body, '<button type="button" class="cf-btn ghost" data-cf-modal="close">关闭</button>');
+    var extra = bank ? "" :
+      '<a class="cf-practice-card" href="' + baseHref() + 'lab-redesign.html"><b>实验体系</b>抗 AI 代做四机制</a>' +
+      '<a class="cf-practice-card" href="' + baseHref() + 'project-packs.html"><b>场景项目包</b>三套贯穿式项目</a>' +
+      '<a class="cf-practice-card" href="' + baseHref() + '课程实验环境.html"><b>实验环境</b>平台与工具说明</a>';
+    return '<p class="cf-sub">' + (bank ? "点击章节即可在本页作答，提交后即时判分并给出解析。" : "九章练习与实验入口均来自教材现有页面，点击即可打开。") + "</p>" +
+      '<div class="cf-practice-grid">' + cards + extra + "</div>";
+  }
+  function openPractice(){
+    var bank = practiceBank();
+    var m = openModal("练习入口", practiceHomeHtml(bank), '<button type="button" class="cf-btn ghost" data-cf-modal="close">关闭</button>');
+    if(!bank) return;
+    var mb = m.querySelector(".cf-modal-body");
+    var quiz = null;
+    function paint(){
+      if(!quiz){ mb.innerHTML = practiceHomeHtml(bank); return; }
+      var list = bank[quiz.key] || [];
+      var total = list.length;
+      if(quiz.idx >= total){
+        mb.innerHTML =
+          '<div class="cf-quiz-done"><div class="cf-quiz-score">得分 <b>' + quiz.score + "</b> / " + total + "</div>" +
+          '<p class="cf-sub">已完成第 ' + esc(quiz.key.slice(2)) + " 章练习。</p>" +
+          '<div class="cf-quiz-actions">' +
+            '<button type="button" class="cf-btn" data-pq-retry="1">再做一次</button>' +
+            '<button type="button" class="cf-btn ghost" data-pq-home="1">返回章节目录</button>' +
+          "</div></div>";
+        return;
+      }
+      var q = list[quiz.idx];
+      var opts = Array.isArray(q.options) ? q.options : [];
+      var picked = quiz.picked;
+      var optsHtml = opts.map(function(o, i){
+        var cls = "cf-q-opt";
+        if(picked != null){
+          if(i === q.answer) cls += " correct";
+          else if(i === picked) cls += " wrong";
+        }
+        return '<button type="button" class="' + cls + '" data-pq-opt="' + i + '"' + (picked != null ? " disabled" : "") + ">" + "ABCD"[i] + ". " + esc(o) + "</button>";
+      }).join("");
+      var fb = picked == null ? "" :
+        '<div class="cf-quiz-fb ' + (picked === q.answer ? "ok" : "ng") + '">' +
+          (picked === q.answer ? "✓ 回答正确" : "✗ 正确答案：" + "ABCD"[q.answer]) +
+          (q.explain ? '<div class="cf-quiz-exp">' + esc(q.explain) + "</div>" : "") +
+        "</div>";
+      var title = PRACTICE_TITLES[parseInt(quiz.key.slice(2), 10) - 1] || "";
+      mb.innerHTML =
+        '<div class="cf-quiz-head"><span class="cf-badge">第 ' + esc(quiz.key.slice(2)) + ' 章</span><span class="cf-quiz-meta">' + esc(title) + '</span><span class="cf-quiz-prog">' + (quiz.idx + 1) + " / " + total + " 题 · 已得 " + quiz.score + " 分</span></div>" +
+        '<div class="cf-q-stem">' + (quiz.idx + 1) + ". " + esc(q.stem) + "</div>" +
+        optsHtml + fb +
+        '<div class="cf-quiz-actions">' +
+          (picked != null ? '<button type="button" class="cf-btn" data-pq-next="1">' + (quiz.idx + 1 >= total ? "查看结果" : "下一题") + "</button>" : "") +
+          '<button type="button" class="cf-btn ghost" data-pq-home="1">返回章节目录</button>' +
+        "</div>";
+    }
+    mb.addEventListener("click", function(e){
+      var t = e.target.closest ? e.target.closest("button") : null;
+      if(!t || !mb.contains(t)) return;
+      if(t.hasAttribute("data-practice-ch")){
+        quiz = {key: t.getAttribute("data-practice-ch"), idx: 0, score: 0, picked: null};
+        paint();
+      } else if(t.hasAttribute("data-pq-home")){
+        quiz = null; paint();
+      } else if(t.hasAttribute("data-pq-opt") && quiz && quiz.picked == null){
+        var i = parseInt(t.getAttribute("data-pq-opt"), 10);
+        var q = (bank[quiz.key] || [])[quiz.idx];
+        quiz.picked = i;
+        if(q && i === q.answer) quiz.score++;
+        paint();
+      } else if(t.hasAttribute("data-pq-next") && quiz){
+        quiz.idx++;
+        quiz.picked = null;
+        paint();
+      } else if(t.hasAttribute("data-pq-retry") && quiz){
+        quiz.idx = 0; quiz.score = 0; quiz.picked = null; paint();
+      }
+    });
   }
 
   /* ---------------- 启动 ---------------- */
@@ -1575,6 +2099,8 @@
     detectAnomalies: detectAnomalies,
     exportCsv: exportCsv,
     getPseudoId: getPseudoId,
-    getLiveState: function(){ return state.live; }
+    getLiveState: function(){ return state.live; },
+    getCheckinState: function(){ return state.checkin; },
+    getRosterFields: function(){ return {fields: ROSTER_FIELDS.slice(), note: ROSTER_NOTE}; }
   };
 })();

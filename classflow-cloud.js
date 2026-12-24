@@ -14,8 +14,8 @@
     publishableKey: "wbpk_toVO64kJ8hHUM8rxfKeMGi_DJbJQYTwlr8gceOzDv9EeggtRH553m6N",
     sdkLocal: "../vendor/workbuddy-cloud-sdk.global.js",
     sdkCdn: "https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-cloud-sdk@dev/lib/index.global.js",
-    teacherCode: "isad-teacher-2026",
-    defaultRoom: "ISAD",
+    teacherCode: "1111",
+    defaultRoom: "ISAD2503408015",
     pollMs: 2000
   };
 
@@ -69,7 +69,12 @@
     try {
       var raw = localStorage.getItem(ID_KEY);
       var obj = raw ? JSON.parse(raw) : null;
-      return obj && obj.role && obj.nickname ? obj : null;
+      if(obj && obj.role && obj.nickname){
+        /* 旧版默认房间 ISAD 为课程共享房间，遗留身份不再沿用，避免串入他人测试数据 */
+        if(obj.room === "ISAD" && CFG.defaultRoom !== "ISAD") return null;
+        return obj;
+      }
+      return null;
     } catch(e){ return null; }
   }
   function setIdentity(role, room, nickname){
@@ -82,6 +87,103 @@
     try { localStorage.removeItem(ID_KEY); } catch(e){}
   }
   function checkTeacherCode(code){ return trim(code) === CFG.teacherCode; }
+
+  /* ---------------- 课堂签到（第二版新增；预览页用本机存储模拟云端表） ---------------- */
+  var LOCAL_CHECKIN_KEY = "isad_classflow_checkins_local_v1";
+  function previewCheckinMode(){ return !!window.CF_PREVIEW_LOCAL_CHECKIN; }
+  function localCheckinList(){
+    try {
+      var raw = localStorage.getItem(LOCAL_CHECKIN_KEY);
+      var arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch(e){ return []; }
+  }
+  function localCheckinSave(arr){
+    try { localStorage.setItem(LOCAL_CHECKIN_KEY, JSON.stringify(arr)); } catch(e){}
+  }
+  function localSendCheckin(p){
+    return new Promise(function(resolve, reject){
+      setTimeout(function(){
+        var room = trim(p.room) || roomOf();
+        var sid = trim(p.studentNo);
+        var list = localCheckinList();
+        for(var i = 0; i < list.length; i++){
+          if(list[i].room === room && list[i].session_id === p.sessionId && String(list[i].student_no) === sid){
+            var err = new Error("该学号已签到，无需重复提交");
+            err.code = "DUPLICATE";
+            reject(err);
+            return;
+          }
+        }
+        var maxId = 0;
+        list.forEach(function(r){ if(Number(r.id) > maxId) maxId = Number(r.id); });
+        var rec = {
+          id: maxId + 1,
+          room: room,
+          session_id: p.sessionId,
+          code: p.code,
+          student_no: sid,
+          student_name: trim(p.studentName),
+          created_at: new Date().toISOString()
+        };
+        list.push(rec);
+        localCheckinSave(list);
+        resolve(rec);
+      }, 120);
+    });
+  }
+  function sendCheckin(payload){
+    payload = payload || {};
+    var room = trim(payload.room) || roomOf();
+    var sessionId = trim(payload.sessionId);
+    var code = trim(payload.code);
+    var sid = trim(payload.studentNo);
+    var sname = trim(payload.studentName);
+    if(!sessionId || !code || !sid || !sname){
+      return Promise.reject(new Error("请填写学号、姓名和签到码"));
+    }
+    if(previewCheckinMode()){
+      return localSendCheckin({room:room, sessionId:sessionId, code:code, studentNo:sid, studentName:sname});
+    }
+    return ensureClient().then(function(c){
+      return c.database.from("cf_checkins").insert({
+        room: room, session_id: sessionId, code: code, student_no: sid, student_name: sname
+      }).select("id, room, session_id, code, student_no, student_name, created_at");
+    }).then(function(res){
+      var rows = unwrap(res);
+      if(!rows || !rows.length) throw new Error("签到记录未返回");
+      return rows[0];
+    }).catch(function(err){
+      var msg = String((err && err.message) || err || "");
+      if(/duplicate|unique|23505/i.test(msg)){
+        var e = new Error("该学号已签到，无需重复提交");
+        e.code = "DUPLICATE";
+        throw e;
+      }
+      throw err;
+    });
+  }
+  function fetchCheckins(sessionId, room){
+    var sid = trim(sessionId);
+    var rm = trim(room) || roomOf();
+    if(previewCheckinMode()){
+      var list = localCheckinList().filter(function(r){
+        return r && r.room === rm && r.session_id === sid;
+      });
+      list.sort(function(a, b){
+        return String(a.created_at || "").localeCompare(String(b.created_at || "")) || (Number(a.id) - Number(b.id));
+      });
+      return Promise.resolve(list);
+    }
+    return ensureClient().then(function(c){
+      return c.database.from("cf_checkins")
+        .select("id, room, session_id, code, student_no, student_name, created_at")
+        .eq("room", rm)
+        .eq("session_id", sid)
+        .order("id", {ascending:true})
+        .limit(500);
+    }).then(unwrap);
+  }
 
   /* ---------------- 弹幕 ---------------- */
   function sendDanmaku(text){
@@ -243,6 +345,8 @@
     setIdentity: setIdentity,
     clearIdentity: clearIdentity,
     checkTeacherCode: checkTeacherCode,
+    sendCheckin: sendCheckin,
+    fetchCheckins: fetchCheckins,
     sendDanmaku: sendDanmaku,
     fetchDanmaku: fetchDanmaku,
     hideDanmaku: hideDanmaku,
