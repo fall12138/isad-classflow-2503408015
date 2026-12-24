@@ -23,15 +23,30 @@
   var state = {
     client: null,
     readyPromise: null,
-    identity: null
+    identity: null,
+    localMode: false,
+    localReason: ""
   };
 
   function loadScript(src){
     return new Promise(function(resolve, reject){
       var s = document.createElement("script");
+      var done = false;
+      var timer = setTimeout(function(){
+        if(done) return;
+        done = true;
+        try { s.parentNode && s.parentNode.removeChild(s); } catch(e){}
+        reject(new Error("加载超时：" + src));
+      }, 8000);
+      function finish(ok, err){
+        if(done) return;
+        done = true;
+        clearTimeout(timer);
+        if(ok) resolve(true); else reject(err);
+      }
       s.src = src;
-      s.onload = function(){ resolve(true); };
-      s.onerror = function(){ reject(new Error("加载失败：" + src)); };
+      s.onload = function(){ finish(true); };
+      s.onerror = function(){ finish(false, new Error("加载失败：" + src)); };
       document.head.appendChild(s);
     });
   }
@@ -132,6 +147,157 @@
       }, 120);
     });
   }
+  /* ---------------- 云端不可用时的本机降级（GitHub Pages 跨域受限等场景） ----------------
+     线上静态页可能无法访问云端（跨域被拒 / SDK 加载失败 / 网络不通）。
+     此时自动切换到 localStorage 演示数据，保证「弹幕管理」「随堂题目」「课堂签到」可用；
+     仅本机生效，页面右上同步条会提示「本机演示模式」。 */
+  var LOCAL_DM_KEY = "isad_classflow_local_dm_v1";
+  var LOCAL_Q_KEY = "isad_classflow_local_questions_v1";
+  var LOCAL_A_KEY = "isad_classflow_local_answers_v1";
+  var DM_SEEDS = [
+    {nickname: "张三", content: "老师，需求分析先写功能需求还是非功能需求？"},
+    {nickname: "李四", content: "实验三的模板在哪里下载？"},
+    {nickname: "王小明", content: "这题我选 B。"}
+  ];
+  function localMode(){ return !!state.localMode; }
+  function enableLocalMode(err){
+    if(state.localMode) return;
+    state.localMode = true;
+    state.localReason = String((err && err.message) || err || "云端不可用");
+    try { if(window.ClassFlow && typeof window.ClassFlow.recomputeSyncState === "function") window.ClassFlow.recomputeSyncState(); } catch(e){}
+  }
+  function isNetworkError(err){
+    var msg = String((err && err.message) || err || "");
+    return /Failed to fetch|NetworkError|Load failed|aborted|CORS|Access-Control|401|403|invalid_client|SDK 未就绪|加载失败|加载超时|ERR_/i.test(msg);
+  }
+  function localRead(key){
+    try {
+      var raw = localStorage.getItem(key);
+      var arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch(e){ return []; }
+  }
+  function localWrite(key, arr){
+    try { localStorage.setItem(key, JSON.stringify(arr)); } catch(e){}
+  }
+  function localNextId(list){
+    var max = 0;
+    (list || []).forEach(function(r){ if(r && Number(r.id) > max) max = Number(r.id); });
+    return max + 1;
+  }
+  function localNow(){ return new Date().toISOString(); }
+  function localDanmakuAll(room){
+    var list = localRead(LOCAL_DM_KEY);
+    var hasRoom = list.some(function(r){ return r && r.room === room; });
+    if(!hasRoom){
+      var markKey = "isad_classflow_local_dm_seeded_" + room;
+      var marked = false;
+      try { marked = !!localStorage.getItem(markKey); } catch(e){}
+      if(!marked){
+        var id = localNextId(list);
+        DM_SEEDS.forEach(function(s, i){
+          list.push({id: id + i, room: room, content: s.content, nickname: s.nickname, visible: true, created_at: new Date(Date.now() + i * 1000).toISOString()});
+        });
+        try { localStorage.setItem(markKey, "1"); } catch(e){}
+        localWrite(LOCAL_DM_KEY, list);
+      }
+    }
+    return list;
+  }
+  function localFetchDanmaku(sinceId, limit){
+    var rm = roomOf(), n = parseInt(sinceId, 10) || 0;
+    var lim = Math.min(parseInt(limit, 10) || 50, 100);
+    var list = localDanmakuAll(rm).filter(function(r){ return r && r.room === rm && Number(r.id) > n; });
+    list.sort(function(a, b){ return Number(a.id) - Number(b.id); });
+    return list.slice(0, lim);
+  }
+  function localSendDanmaku(text){
+    var id = state.identity;
+    if(!id) return Promise.reject(new Error("请先进入课堂"));
+    var content = trim(text).slice(0, 200);
+    if(!content) return Promise.reject(new Error("弹幕内容不能为空"));
+    var list = localDanmakuAll(id.room);
+    var row = {id: localNextId(list), room: id.room, content: content, nickname: id.nickname, visible: true, created_at: localNow()};
+    list.push(row);
+    localWrite(LOCAL_DM_KEY, list);
+    return Promise.resolve([row]);
+  }
+  function localHideDanmaku(id){
+    if(!state.identity || state.identity.role !== "teacher") return Promise.reject(new Error("仅教师可隐藏弹幕"));
+    var list = localDanmakuAll(roomOf()), found = null;
+    list.forEach(function(r){
+      if(String(r.id) === String(id)){ r.visible = false; found = r; }
+    });
+    if(!found) return Promise.reject(new Error("弹幕不存在"));
+    localWrite(LOCAL_DM_KEY, list);
+    return Promise.resolve([{id: found.id, visible: false}]);
+  }
+  function localFetchQuestions(sinceId){
+    var rm = roomOf(), n = parseInt(sinceId, 10) || 0;
+    return localRead(LOCAL_Q_KEY).filter(function(r){
+      return r && r.room === rm && r.published !== false && Number(r.id) > n;
+    }).sort(function(a, b){ return Number(a.id) - Number(b.id); }).slice(0, 100);
+  }
+  function localPublishQuestion(q){
+    if(!state.identity || state.identity.role !== "teacher") return Promise.reject(new Error("仅教师可发布题目"));
+    q = q || {};
+    var stem = trim(q.stem).slice(0, 500);
+    if(!stem) return Promise.reject(new Error("题干不能为空"));
+    var list = localRead(LOCAL_Q_KEY);
+    var row = {
+      id: localNextId(list), room: roomOf(), stem: stem,
+      options: JSON.stringify((q.options || []).map(function(o){ return trim(o).slice(0, 120); }).filter(Boolean)),
+      answer_index: parseInt(q.answer_index, 10) >= 0 ? parseInt(q.answer_index, 10) : 0,
+      explanation: trim(q.explanation || "").slice(0, 500),
+      published: true, created_at: localNow(), updated_at: localNow()
+    };
+    list.push(row);
+    localWrite(LOCAL_Q_KEY, list);
+    return Promise.resolve([row]);
+  }
+  function localWithdrawQuestion(id){
+    if(!state.identity || state.identity.role !== "teacher") return Promise.reject(new Error("仅教师可撤回题目"));
+    var list = localRead(LOCAL_Q_KEY), found = null;
+    list.forEach(function(r){
+      if(String(r.id) === String(id)){ r.published = false; r.updated_at = localNow(); found = r; }
+    });
+    if(!found) return Promise.reject(new Error("题目不存在"));
+    localWrite(LOCAL_Q_KEY, list);
+    return Promise.resolve([{id: found.id, published: false}]);
+  }
+  function localSubmitAnswer(questionId, choice, pseudoId){
+    if(!state.identity) return Promise.reject(new Error("请先进入课堂"));
+    var qid = parseInt(questionId, 10), idx = parseInt(choice, 10);
+    if(!qid || idx < 0) return Promise.reject(new Error("作答无效"));
+    var list = localRead(LOCAL_A_KEY);
+    var row = {id: localNextId(list), question_id: qid, room: roomOf(), display_name: state.identity.nickname, choice: idx, created_at: localNow()};
+    var pid = trim(pseudoId).slice(0, 32);
+    if(pid) row.pseudo_id = pid;
+    list.push(row);
+    localWrite(LOCAL_A_KEY, list);
+    return Promise.resolve([row]);
+  }
+  function localFetchAnswers(questionId){
+    var rm = roomOf(), qid = parseInt(questionId, 10);
+    return localRead(LOCAL_A_KEY).filter(function(r){
+      return r && r.room === rm && Number(r.question_id) === qid;
+    }).sort(function(a, b){ return Number(a.id) - Number(b.id); }).slice(-500);
+  }
+  /* 云端优先，失败时自动降级本机；非网络类的业务错误（如重复签到）仍抛给调用方 */
+  function cloudOrLocal(cloudFn, localFn, opts){
+    opts = opts || {};
+    if(state.localMode) return Promise.resolve().then(localFn);
+    return Promise.resolve().then(cloudFn).catch(function(err){
+      if(state.localMode) return localFn();
+      if(isNetworkError(err)){
+        enableLocalMode(err);
+        return localFn();
+      }
+      if(opts.fallbackAny) return localFn();
+      throw err;
+    });
+  }
+
   function sendCheckin(payload){
     payload = payload || {};
     var room = trim(payload.room) || roomOf();
@@ -145,17 +311,21 @@
     if(previewCheckinMode()){
       return localSendCheckin({room:room, sessionId:sessionId, code:code, studentNo:sid, studentName:sname});
     }
-    return ensureClient().then(function(c){
-      return c.database.from("cf_checkins").insert({
-        room: room, session_id: sessionId, code: code, student_no: sid, student_name: sname
-      }).select("id, room, session_id, code, student_no, student_name, created_at");
-    }).then(function(res){
-      var rows = unwrap(res);
-      if(!rows || !rows.length) throw new Error("签到记录未返回");
-      return rows[0];
-    }).catch(function(err){
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        return c.database.from("cf_checkins").insert({
+          room: room, session_id: sessionId, code: code, student_no: sid, student_name: sname
+        }).select("id, room, session_id, code, student_no, student_name, created_at");
+      }).then(function(res){
+        var rows = unwrap(res);
+        if(!rows || !rows.length) throw new Error("签到记录未返回");
+        return rows[0];
+      });
+    }, function(){
+      return localSendCheckin({room:room, sessionId:sessionId, code:code, studentNo:sid, studentName:sname});
+    }, {fallbackAny: true}).catch(function(err){
       var msg = String((err && err.message) || err || "");
-      if(/duplicate|unique|23505/i.test(msg)){
+      if(/duplicate|unique|23505|已签到/i.test(msg)){
         var e = new Error("该学号已签到，无需重复提交");
         e.code = "DUPLICATE";
         throw e;
@@ -175,14 +345,22 @@
       });
       return Promise.resolve(list);
     }
-    return ensureClient().then(function(c){
-      return c.database.from("cf_checkins")
-        .select("id, room, session_id, code, student_no, student_name, created_at")
-        .eq("room", rm)
-        .eq("session_id", sid)
-        .order("id", {ascending:true})
-        .limit(500);
-    }).then(unwrap);
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        return c.database.from("cf_checkins")
+          .select("id, room, session_id, code, student_no, student_name, created_at")
+          .eq("room", rm)
+          .eq("session_id", sid)
+          .order("id", {ascending:true})
+          .limit(500);
+      }).then(unwrap);
+    }, function(){
+      var arr = localCheckinList().filter(function(r){
+        return r && r.room === rm && r.session_id === sid;
+      });
+      arr.sort(function(a, b){ return Number(a.id) - Number(b.id); });
+      return arr;
+    }, {fallbackAny: true});
   }
 
   /* ---------------- 弹幕 ---------------- */
@@ -191,36 +369,50 @@
     if(!id) return Promise.reject(new Error("请先进入课堂"));
     var content = trim(text).slice(0, 200);
     if(!content) return Promise.reject(new Error("弹幕内容不能为空"));
-    return ensureClient().then(function(c){
-      return c.database.from("cf_danmaku").insert({
-        room: id.room, content: content, nickname: id.nickname, visible: true
-      }).select("id, content, nickname, created_at");
-    }).then(unwrap);
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        return c.database.from("cf_danmaku").insert({
+          room: id.room, content: content, nickname: id.nickname, visible: true
+        }).select("id, content, nickname, created_at");
+      }).then(unwrap);
+    }, function(){
+      return localSendDanmaku(content);
+    });
   }
   function fetchDanmaku(sinceId, limit){
     var n = parseInt(sinceId, 10) || 0;
-    return ensureClient().then(function(c){
-      var q = c.database.from("cf_danmaku")
-        .select("id, room, content, nickname, visible, created_at")
-        .eq("room", roomOf())
-        .gt("id", n)
-        .order("id", {ascending:true})
-        .limit(Math.min(parseInt(limit, 10) || 50, 100));
-      return q;
-    }).then(unwrap);
+    var lim = Math.min(parseInt(limit, 10) || 50, 100);
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        var q = c.database.from("cf_danmaku")
+          .select("id, room, content, nickname, visible, created_at")
+          .eq("room", roomOf())
+          .gt("id", n)
+          .order("id", {ascending:true})
+          .limit(lim);
+        return q;
+      }).then(unwrap);
+    }, function(){
+      return localFetchDanmaku(n, lim);
+    });
   }
   function hideDanmaku(id){
     if(!state.identity || state.identity.role !== "teacher") return Promise.reject(new Error("仅教师可隐藏弹幕"));
-    return ensureClient().then(function(c){
-      return c.database.from("cf_danmaku").update({visible:false}).eq("id", id).select("id, visible");
-    }).then(unwrap);
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        return c.database.from("cf_danmaku").update({visible:false}).eq("id", id).select("id, visible");
+      }).then(unwrap);
+    }, function(){
+      return localHideDanmaku(id);
+    });
   }
 
   /* ---------------- 题目 ---------------- */
   function publishQuestion(q){
     if(!state.identity || state.identity.role !== "teacher") return Promise.reject(new Error("仅教师可发布题目"));
-    var stem = trim(q.stem).slice(0, 500);
+    var stem = trim(q && q.stem).slice(0, 500);
     if(!stem) return Promise.reject(new Error("题干不能为空"));
+    q = q || {};
     var payload = {
       room: roomOf(),
       stem: stem,
@@ -230,27 +422,39 @@
       published: true,
       updated_at: new Date().toISOString()
     };
-    return ensureClient().then(function(c){
-      return c.database.from("cf_questions").insert(payload).select("id, stem, options, published, created_at");
-    }).then(unwrap);
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        return c.database.from("cf_questions").insert(payload).select("id, stem, options, published, created_at");
+      }).then(unwrap);
+    }, function(){
+      return localPublishQuestion(q);
+    });
   }
   function fetchQuestions(sinceId){
     var n = parseInt(sinceId, 10) || 0;
-    return ensureClient().then(function(c){
-      return c.database.from("cf_questions")
-        .select("id, room, stem, options, published, created_at")
-        .eq("room", roomOf())
-        .eq("published", true)
-        .gt("id", n)
-        .order("id", {ascending:true})
-        .limit(100);
-    }).then(unwrap);
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        return c.database.from("cf_questions")
+          .select("id, room, stem, options, published, created_at")
+          .eq("room", roomOf())
+          .eq("published", true)
+          .gt("id", n)
+          .order("id", {ascending:true})
+          .limit(100);
+      }).then(unwrap);
+    }, function(){
+      return localFetchQuestions(n);
+    });
   }
   function withdrawQuestion(id){
     if(!state.identity || state.identity.role !== "teacher") return Promise.reject(new Error("仅教师可撤回题目"));
-    return ensureClient().then(function(c){
-      return c.database.from("cf_questions").update({published:false, updated_at:new Date().toISOString()}).eq("id", id).select("id, published");
-    }).then(unwrap);
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        return c.database.from("cf_questions").update({published:false, updated_at:new Date().toISOString()}).eq("id", id).select("id, published");
+      }).then(unwrap);
+    }, function(){
+      return localWithdrawQuestion(id);
+    });
   }
 
   /* ---------------- 答卷 ---------------- */
@@ -266,10 +470,14 @@
     };
     var pid = trim(pseudoId).slice(0, 32);
     if(pid) payload.pseudo_id = pid;
-    return ensureClient().then(function(c){
-      return c.database.from("cf_answers").insert(payload)
-        .select("id, question_id, choice, created_at");
-    }).then(unwrap);
+    return cloudOrLocal(function(){
+      return ensureClient().then(function(c){
+        return c.database.from("cf_answers").insert(payload)
+          .select("id, question_id, choice, created_at");
+      }).then(unwrap);
+    }, function(){
+      return localSubmitAnswer(qid, idx, pid);
+    });
   }
   /* 优先按 D4 §5.2 追加读取 pseudo_id（可空）；若目标表尚未添加该列（线上未执行 DDL），
      自动回退到 v1.0 的 select 字段，由归档层按昵称回退派生伪 ID（D4 §4.4）。 */
@@ -284,10 +492,14 @@
           .limit(500);
       }).then(unwrap);
     }
-    return query(true).catch(function(err){
-      var msg = String(err && err.message || "");
-      if(/pseudo_id|column|42703/i.test(msg)) return query(false);
-      throw err;
+    return cloudOrLocal(function(){
+      return query(true).catch(function(err){
+        var msg = String(err && err.message || "");
+        if(/pseudo_id|column|42703/i.test(msg)) return query(false);
+        throw err;
+      });
+    }, function(){
+      return localFetchAnswers(questionId);
     });
   }
 
@@ -341,6 +553,8 @@
   window.ClassFlowCloud = {
     config: CFG,
     ready: ensureClient,
+    isLocalMode: localMode,
+    getLocalReason: function(){ return state.localReason; },
     getIdentity: function(){ return state.identity; },
     setIdentity: setIdentity,
     clearIdentity: clearIdentity,

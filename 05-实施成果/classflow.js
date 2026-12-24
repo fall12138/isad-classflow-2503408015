@@ -1395,6 +1395,10 @@
     if(!state.modal || state.modal.hidden) return;
     var bar = byId("cfSyncBar");
     if(!bar) return;
+    if(cloud() && cloud().isLocalMode && cloud().isLocalMode()){
+      bar.textContent = "● 本机演示模式（云端不可用，数据仅保存在本机浏览器）";
+      return;
+    }
     var s = state.live.syncState;
     if(s === "degraded"){
       bar.innerHTML = '⚠ 同步已暂停（连续失败 3 次） <button type="button" class="cf-btn ghost" data-cf-modal="liveRetry">重试</button>';
@@ -1531,7 +1535,10 @@
             (r.visible !== false ? '<button type="button" class="cf-dm-hide" data-hide="' + r.id + '">隐藏</button>' : '<span class="cf-dm-hidden">已隐藏</span>') +
             "</div>";
         }).join("") : '<div class="cf-empty">暂无弹幕</div>';
-      }).catch(function(){});
+        updateSyncBar();
+      }).catch(function(err){
+        if(byId("cfLiveDmList")) box.innerHTML = '<div class="cf-empty">弹幕读取失败：' + esc((err && err.message) || "未知错误") + "</div>";
+      });
     }
     var qbox = byId("cfLiveQuestionList");
     if(qbox){
@@ -1543,7 +1550,10 @@
             '<button type="button" class="cf-btn ghost" data-stats="' + r.id + '">答题统计</button>' +
             '<button type="button" class="cf-btn ghost" data-withdraw="' + r.id + '">撤回</button></div>';
         }).join("") : '<div class="cf-empty">暂无已发布题目</div>';
-      }).catch(function(){});
+        updateSyncBar();
+      }).catch(function(err){
+        if(byId("cfLiveQuestionList")) qbox.innerHTML = '<div class="cf-empty">题目读取失败：' + esc((err && err.message) || "未知错误") + "</div>";
+      });
     }
   }
   function parseOptions(raw){
@@ -2101,6 +2111,7 @@
     getPseudoId: getPseudoId,
     getLiveState: function(){ return state.live; },
     getCheckinState: function(){ return state.checkin; },
+    recomputeSyncState: recomputeSyncState,
     getRosterFields: function(){ return {fields: ROSTER_FIELDS.slice(), note: ROSTER_NOTE}; }
   };
 })();
