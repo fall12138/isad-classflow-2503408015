@@ -51,6 +51,7 @@
     });
   }
   function ensureClient(){
+    if(state.localMode) return Promise.reject(new Error(state.localReason || "本机演示模式"));
     if(state.client) return Promise.resolve(state.client);
     if(state.readyPromise) return state.readyPromise;
     state.readyPromise = (window.WorkBuddyCloud
@@ -166,6 +167,13 @@
     state.localReason = String((err && err.message) || err || "云端不可用");
     try { if(window.ClassFlow && typeof window.ClassFlow.recomputeSyncState === "function") window.ClassFlow.recomputeSyncState(); } catch(e){}
   }
+  /* GitHub Pages 域名未登记在云端允许来源中（跨域 403），直接使用本机演示数据，避免等待 SDK/CDN 超时 */
+  try {
+    if(/\.github\.io$/i.test(window.location.hostname)){
+      state.localMode = true;
+      state.localReason = "GitHub Pages 跨域受限，已启用本机演示数据";
+    }
+  } catch(e){}
   function isNetworkError(err){
     var msg = String((err && err.message) || err || "");
     return /Failed to fetch|NetworkError|Load failed|aborted|CORS|Access-Control|401|403|invalid_client|SDK 未就绪|加载失败|加载超时|ERR_/i.test(msg);
