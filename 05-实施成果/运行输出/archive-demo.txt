@@ -1,0 +1,169 @@
+=== ClassFlow Archive 本地 mock 演示（不访问网络、不写线上仓库）===
+写入目标：demo-owner/isad-classflow-2503408015 @ main
+白名单校验：{"ok":true,"reason":"ok"}
+生产仓库校验（应拒绝）：{"ok":false,"reason":"禁止写入课程/生产组织仓库：DSDH-ar/isad-classflow-2503408015"}
+
+--- 生成的入仓文件（5 个）---
+data/ISAD/2026-12-16/attendance.json  (821 bytes)
+data/ISAD/2026-12-16/danmaku.json  (565 bytes)
+data/ISAD/2026-12-16/questions.json  (515 bytes)
+data/ISAD/2026-12-16/answers.json  (1159 bytes)
+data/ISAD/2026-12-16/stats.csv  (152 bytes)
+脱敏自检：{"ok":true,"hits":[]}
+
+--- attendance.json 全文 ---
+{
+  "schema_version": "1.0",
+  "kind": "attendance",
+  "room": "ISAD",
+  "session_date": "2026-12-16",
+  "generated_at": "2026-12-16T10:15:03Z",
+  "source": "classflow-archive.js",
+  "desensitized": true,
+  "records": [
+    {
+      "pseudo_id": "stu_2345df",
+      "seq": 1,
+      "name_mask": "张*",
+      "major": "信息资源管理",
+      "status": "正常",
+      "status_code": "normal",
+      "remark": ""
+    },
+    {
+      "pseudo_id": "stu_6f3588",
+      "seq": 2,
+      "name_mask": "欧***",
+      "major": "图书馆学",
+      "status": "请假",
+      "status_code": "leave",
+      "remark": "事假"
+    },
+    {
+      "pseudo_id": "stu_08620c",
+      "seq": 3,
+      "name_mask": "李*",
+      "major": "档案学",
+      "status": "迟到",
+      "status_code": "late",
+      "remark": ""
+    }
+  ]
+}
+
+--- questions.json 全文（不含 answer_index / explanation）---
+{
+  "schema_version": "1.0",
+  "kind": "questions",
+  "room": "ISAD",
+  "session_date": "2026-12-16",
+  "generated_at": "2026-12-16T10:15:03Z",
+  "source": "classflow-archive.js",
+  "desensitized": true,
+  "records": [
+    {
+      "id": 7,
+      "stem": "需求分析阶段的核心产出是什么？",
+      "options": [
+        "需求规格说明书",
+        "项目计划",
+        "测试报告",
+        "用户手册"
+      ],
+      "published": true,
+      "created_at": "2026-12-16T10:00:00Z"
+    }
+  ]
+}
+
+--- answers.json 全文（含 flag 标记）---
+{
+  "schema_version": "1.0",
+  "kind": "answers",
+  "room": "ISAD",
+  "session_date": "2026-12-16",
+  "generated_at": "2026-12-16T10:15:03Z",
+  "source": "classflow-archive.js",
+  "desensitized": true,
+  "records": [
+    {
+      "id": 901,
+      "question_id": 7,
+      "pseudo_id": "stu_7c1a9e81",
+      "display_name": "小林",
+      "choice": 1,
+      "choice_label": "B",
+      "created_at": "2026-12-16T10:08:41Z",
+      "flag": null
+    },
+    {
+      "id": 902,
+      "question_id": 7,
+      "pseudo_id": "stu_7c1a9e81",
+      "display_name": "小林",
+      "choice": 2,
+      "choice_label": "C",
+      "created_at": "2026-12-16T10:09:10Z",
+      "flag": "duplicate"
+    },
+    {
+      "id": 903,
+      "question_id": 7,
+      "pseudo_id": "stu_12ab34cd",
+      "display_name": "小王",
+      "choice": 1,
+      "choice_label": "B",
+      "created_at": "2026-12-16T10:09:20Z",
+      "flag": "suspect"
+    },
+    {
+      "id": 904,
+      "question_id": 7,
+      "pseudo_id": "stu_12ab34cd",
+      "display_name": "小张",
+      "choice": 3,
+      "choice_label": "D",
+      "created_at": "2026-12-16T10:09:30Z",
+      "flag": "suspect"
+    }
+  ]
+}
+
+--- stats.csv 全文 ---
+question_id,option_index,option_label,count,ratio,effective_total,raw_total
+7,0,A,0,0.0000,2,4
+7,1,B,2,1.0000,2,4
+7,2,C,0,0.0000,2,4
+7,3,D,0,0.0000,2,4
+
+--- 首次提交结果 ---
+{"committed":["data/ISAD/2026-12-16/attendance.json","data/ISAD/2026-12-16/danmaku.json","data/ISAD/2026-12-16/questions.json","data/ISAD/2026-12-16/answers.json","data/ISAD/2026-12-16/stats.csv"],"skipped":[],"queued":false,"pending":0}
+mock 请求记录：
+  01 GET data/ISAD/2026-12-16/attendance.json -> 404
+  02 PUT data/ISAD/2026-12-16/attendance.json -> 201
+  03 GET data/ISAD/2026-12-16/danmaku.json -> 404
+  04 PUT data/ISAD/2026-12-16/danmaku.json -> 201
+  05 GET data/ISAD/2026-12-16/questions.json -> 404
+  06 PUT data/ISAD/2026-12-16/questions.json -> 201
+  07 GET data/ISAD/2026-12-16/answers.json -> 404
+  08 PUT data/ISAD/2026-12-16/answers.json -> 201
+  09 GET data/ISAD/2026-12-16/stats.csv -> 404
+  10 PUT data/ISAD/2026-12-16/stats.csv -> 201
+commit 记录：
+  data: archive ISAD/2026-12-16  => data/ISAD/2026-12-16/attendance.json
+  data: archive ISAD/2026-12-16  => data/ISAD/2026-12-16/danmaku.json
+  data: archive ISAD/2026-12-16  => data/ISAD/2026-12-16/questions.json
+  data: archive ISAD/2026-12-16  => data/ISAD/2026-12-16/answers.json
+  data: archive ISAD/2026-12-16  => data/ISAD/2026-12-16/stats.csv
+
+--- 再次提交（幂等，仅 GET 比对，无 PUT）---
+{"committed":[],"skipped":["data/ISAD/2026-12-16/attendance.json","data/ISAD/2026-12-16/danmaku.json","data/ISAD/2026-12-16/questions.json","data/ISAD/2026-12-16/answers.json","data/ISAD/2026-12-16/stats.csv"],"queued":false,"pending":0}
+  01 GET data/ISAD/2026-12-16/attendance.json -> 200
+  02 GET data/ISAD/2026-12-16/danmaku.json -> 200
+  03 GET data/ISAD/2026-12-16/questions.json -> 200
+  04 GET data/ISAD/2026-12-16/answers.json -> 200
+  05 GET data/ISAD/2026-12-16/stats.csv -> 200
+
+--- 最近 2 条审计记录 ---
+  {"action":"archive","result":"ok","target":"demo-owner/isad-classflow-2503408015","room":"ISAD","date":"2026-12-16","committed":[],"skipped":["data/ISAD/2026-12-16/attendance.json","data/ISAD/2026-12-16/danmaku.json","data/ISAD/2026-12-16/questions.json","data/ISAD/2026-12-16/answers.json","data/ISAD/2026-12-16/stats.csv"],"at":"2026-12-16T14:04:17Z"}
+  {"action":"archive","result":"ok","target":"demo-owner/isad-classflow-2503408015","room":"ISAD","date":"2026-12-16","committed":["data/ISAD/2026-12-16/attendance.json","data/ISAD/2026-12-16/danmaku.json","data/ISAD/2026-12-16/questions.json","data/ISAD/2026-12-16/answers.json","data/ISAD/2026-12-16/stats.csv"],"skipped":[],"at":"2026-12-16T14:04:17Z"}

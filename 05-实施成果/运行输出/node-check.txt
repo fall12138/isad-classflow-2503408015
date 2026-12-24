@@ -1,0 +1,8 @@
+$ node --check classflow.js
+OK (exit 0)
+$ node --check classflow-cloud.js
+OK (exit 0)
+$ node --check classflow-archive.js
+OK (exit 0)
+$ node --check classflow-mock.js
+OK (exit 0)

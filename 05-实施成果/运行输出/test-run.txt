@@ -1,0 +1,46 @@
+========== archive.test.js ==========
+PASS  TC-F-001  场次归档四类文件写入并核对字段
+PASS  TC-B-001  空场次（0 弹幕 / 0 答卷）归档
+PASS  TC-B-003  学号 8 位与 12 位边界脱敏
+PASS  TC-S-002  脱敏自检发现明文学号时阻断提交
+PASS  TC-S-001  写入目标为生产仓库时被拒绝并记入审计
+PASS  TC-E-002  写入冲突 409 后重试成功
+PASS  TC-E-002b  409 重试 3 次耗尽后入队不丢数据
+PASS  TC-E-003  断网期间事件入队、恢复后补交
+PASS  TC-E-003b  401 不重试、不入队，提示令牌问题
+PASS  TC-F-005  重复作答与疑似代答标记（规则可由六字段复算）
+      · 500 条弹幕 + 4 条考勤 序列化耗时 1ms
+PASS  TC-B-002 / NFR-06  500 条弹幕单场次序列化与提交（耗时 ≤500ms）
+PASS  NFR-03 / NFR-08  入仓文件无明文学号、无盐、无凭据前缀
+PASS  输入校验  非法路径 / 日期 / 数据源 / choice 应拒绝
+
+[archive.test.js] total=13 passed=13 failed=0
+========== sync.test.js ==========
+PASS  TC-E-001  连续 3 次失败触发降级并停止轮询
+PASS  TC-E-001b  成功一次即清零失败计数（必须是连续失败）
+PASS  TC-E-001c  缺省 opts 保持 v1.0 行为（不计数、不停止）
+PASS  TC-F-003  单一控制器：restart 前先 stop，且任务慢于周期时不叠加并发
+PASS  FR-07/FR-11 扩展  submitAnswer 可选 pseudoId 与 fetchAnswers 列回退
+PASS  兼容性  poll 透传 onError 抛出的异常不破坏降级逻辑
+
+[sync.test.js] total=6 passed=6 failed=0
+========== classflow-helpers.test.js ==========
+PASS  TC-C-001  v1.0 名单解析与映射（回归）
+PASS  FR-13 / TC-F-004  computeStats：有效作答口径、空状态
+PASS  FR-12  detectAnomalies：重复作答与映射冲突
+PASS  NFR-10 / TC-F-004  exportCsv 与入仓 stats.csv 同口径
+PASS  FR-12 前置  学生端伪 ID 持久化且格式合法
+PASS  FR-10 状态  初始同步状态为 idle（未打开互动面板不轮询）
+
+[classflow-helpers.test.js] total=6 passed=6 failed=0
+========== static.test.js ==========
+PASS  TC-C-002  node --check 四个脚本全部通过
+PASS  NFR-07  v1.0 五类功能入口未被移除
+PASS  A2 落点  classflow-cloud.js 的 8 个云端方法仍导出，poll 支持 opts 降级
+PASS  A5 落点  归档模块导出接口完备
+PASS  NFR-08（本期范围）  新增/改造代码与入仓数据不含真实令牌、盐或明文口令常量
+PASS  无遗留调试输出  生产脚本不含 console.log / debugger
+
+[static.test.js] total=6 passed=6 failed=0
+========== SUMMARY ==========
+test files: 4 | failed files: 0
